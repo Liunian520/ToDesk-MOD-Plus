@@ -386,6 +386,7 @@ namespace ToDeskModPlus
         public readonly int ReverseConfirmCount;
         public readonly long IdleResetMs;
         public readonly long TentativeIdleMs;
+        public readonly long VoteWindowMs;
 
         public WheelFilterProfile(
             WheelFilterPreset preset,
@@ -395,7 +396,8 @@ namespace ToDeskModPlus
             long oppClusterMs,
             int reverseConfirmCount,
             long idleResetMs,
-            long tentativeIdleMs)
+            long tentativeIdleMs,
+            long voteWindowMs)
         {
             Preset = preset;
             Key = key;
@@ -405,6 +407,7 @@ namespace ToDeskModPlus
             ReverseConfirmCount = reverseConfirmCount;
             IdleResetMs = idleResetMs;
             TentativeIdleMs = tentativeIdleMs;
+            VoteWindowMs = voteWindowMs;
         }
 
         public static WheelFilterProfile FromPreset(WheelFilterPreset preset)
@@ -412,12 +415,12 @@ namespace ToDeskModPlus
             switch (preset)
             {
                 case WheelFilterPreset.Mild:
-                    return new WheelFilterProfile(WheelFilterPreset.Mild, "Fast", "极速", 85, 15, 2, 550, 180);
+                    return new WheelFilterProfile(WheelFilterPreset.Mild, "Fast", "极速", 55, 15, 2, 450, 320, 300);
                 case WheelFilterPreset.Strong:
-                    return new WheelFilterProfile(WheelFilterPreset.Strong, "Strong", "强力", 120, 30, 3, 750, 220);
+                    return new WheelFilterProfile(WheelFilterPreset.Strong, "Strong", "强力", 80, 20, 3, 650, 380, 420);
                 case WheelFilterPreset.Standard:
                 default:
-                    return new WheelFilterProfile(WheelFilterPreset.Standard, "Standard", "均衡", 70, 15, 3, 520, 180);
+                    return new WheelFilterProfile(WheelFilterPreset.Standard, "Standard", "均衡", 60, 15, 3, 520, 360, 360);
             }
         }
 
@@ -440,15 +443,23 @@ namespace ToDeskModPlus
 
     /// <summary>
     /// Stateful anti-bounce filter for remote-injected mouse wheel events.
-    /// Hook callback path: zero allocations, zero locks.
+    /// Hook callback path: zero allocations, zero locks (fixed ring buffer).
     /// </summary>
     internal sealed class WheelAntiBounceFilter
     {
+        private const int WindowCap = 16;
+
+        private readonly long[] _evtTime = new long[WindowCap];
+        private readonly sbyte[] _evtDir = new sbyte[WindowCap];
+        private int _evtHead;
+        private int _evtCount;
+
         private WheelFilterProfile _profile;
         private int _lockedDir;
         private long _lastAcceptedMs;
         private int _pendingOppCount;
-        private long _lastOppMs;
+        private long _lastCountedOppMs;
+        private int _sameDuringOppCount;
         private int _dirStreak;
 
         public WheelAntiBounceFilter(WheelFilterProfile profile)
@@ -464,11 +475,37 @@ namespace ToDeskModPlus
 
         public void Reset()
         {
+            _evtHead = 0;
+            _evtCount = 0;
             _lockedDir = 0;
             _lastAcceptedMs = 0;
             _pendingOppCount = 0;
-            _lastOppMs = 0;
+            _lastCountedOppMs = 0;
+            _sameDuringOppCount = 0;
             _dirStreak = 0;
+        }
+
+        private void RecordImpulse(long nowMs, int dir)
+        {
+            _evtTime[_evtHead] = nowMs;
+            _evtDir[_evtHead] = (sbyte)dir;
+            _evtHead++;
+            if (_evtHead >= WindowCap) _evtHead = 0;
+            if (_evtCount < WindowCap) _evtCount++;
+        }
+
+        private void CountRecentVotes(long nowMs, long windowMs, int targetDir, out int targetVotes, out int otherVotes)
+        {
+            targetVotes = 0;
+            otherVotes = 0;
+            for (int i = 0; i < _evtCount; i++)
+            {
+                int idx = _evtHead - 1 - i;
+                if (idx < 0) idx += WindowCap;
+                if ((nowMs - _evtTime[idx]) > windowMs) break;
+                if (_evtDir[idx] == targetDir) targetVotes++;
+                else otherVotes++;
+            }
         }
 
         public bool ShouldPass(int delta, uint flags, long nowMs, bool onlyInjected, out bool blocked)
@@ -485,47 +522,78 @@ namespace ToDeskModPlus
 
             WheelFilterProfile p = _profile;
             int dir = delta > 0 ? 1 : -1;
-            long curIdle = (_dirStreak >= 3) ? p.IdleResetMs : p.TentativeIdleMs;
+            long curIdle = (_dirStreak >= 2) ? p.IdleResetMs : p.TentativeIdleMs;
 
             if (_lockedDir == 0 || (nowMs - _lastAcceptedMs) > curIdle)
             {
+                Reset();
                 _lockedDir = dir;
                 _lastAcceptedMs = nowMs;
-                _pendingOppCount = 0;
-                _lastOppMs = 0;
                 _dirStreak = 1;
+                RecordImpulse(nowMs, dir);
                 return true;
             }
 
             if (dir == _lockedDir)
             {
+                // Anti-trap: ignore a single stray old-direction glitch mid-reversal
+                if (_pendingOppCount >= 2 && _lastCountedOppMs != 0 && (nowMs - _lastCountedOppMs) <= 150 && _sameDuringOppCount == 0)
+                {
+                    _sameDuringOppCount = 1;
+                    RecordImpulse(nowMs, dir);
+                    blocked = true;
+                    return false;
+                }
+
                 _lastAcceptedMs = nowMs;
                 _pendingOppCount = 0;
+                _sameDuringOppCount = 0;
                 _dirStreak++;
+                RecordImpulse(nowMs, dir);
                 return true;
             }
 
-            long sinceAccepted = nowMs - _lastAcceptedMs;
-            if (sinceAccepted <= p.InBurstGlitchMs)
+            int oppVotes;
+            int sameVotes;
+            CountRecentVotes(nowMs, p.VoteWindowMs, dir, out oppVotes, out sameVotes);
+
+            // Burst glitch filter (tight <=20ms on notch #1 to stop hardware bounce without delaying genuine reversals)
+            long burstGuardMs = (_dirStreak >= 2) ? p.InBurstGlitchMs : Math.Min(p.InBurstGlitchMs, 20);
+            if (oppVotes == 0 && (nowMs - _lastAcceptedMs) <= burstGuardMs)
             {
-                _lastOppMs = nowMs;
                 blocked = true;
                 return false;
             }
 
-            if (_pendingOppCount == 0 || (nowMs - _lastOppMs) >= p.OppClusterMs)
+            // Expire stale opposite chain so two isolated glitches far apart don't fake a reversal
+            if (_pendingOppCount > 0 && _lastCountedOppMs != 0 && (nowMs - _lastCountedOppMs) > 160)
             {
-                _pendingOppCount++;
+                _pendingOppCount = 0;
+                _sameDuringOppCount = 0;
             }
-            _lastOppMs = nowMs;
 
-            int need = (_dirStreak >= 3) ? p.ReverseConfirmCount : 1;
-            if (_pendingOppCount >= need)
+            // Non-starving cluster deduplication: do NOT update _lastCountedOppMs when merged
+            if (_lastCountedOppMs != 0 && (nowMs - _lastCountedOppMs) < p.OppClusterMs)
             {
+                blocked = true;
+                return false;
+            }
+
+            _lastCountedOppMs = nowMs;
+            _pendingOppCount++;
+            _sameDuringOppCount = 0;
+            RecordImpulse(nowMs, dir);
+            oppVotes++;
+
+            int need = (_dirStreak >= 2) ? p.ReverseConfirmCount : Math.Min(2, p.ReverseConfirmCount);
+            if (_pendingOppCount >= need || (oppVotes >= p.ReverseConfirmCount && oppVotes >= sameVotes + 2))
+            {
+                // Clear pre-flip vote history so old-direction ticks can't bounce the new lock back
+                Reset();
                 _lockedDir = dir;
                 _lastAcceptedMs = nowMs;
-                _pendingOppCount = 0;
                 _dirStreak = 1;
+                RecordImpulse(nowMs, dir);
                 return true;
             }
 
@@ -4401,6 +4469,57 @@ namespace ToDeskModPlus
 
                 bool filterOk = stdOk && fastOk && strongOk;
 
+                // 7d. 回归测试 1：首格零预热保护（突发毛刺与 200ms 延迟毛刺均被拦截，不误翻方向）
+                strongFilter.Reset();
+                bool reg1 = strongFilter.ShouldPass(120, 0x01u, 1000, true, out blk)
+                    && !strongFilter.ShouldPass(-120, 0x01u, 1005, true, out blk)
+                    && !strongFilter.ShouldPass(-120, 0x01u, 1200, true, out blk)
+                    && strongFilter.ShouldPass(120, 0x01u, 1250, true, out blk);
+
+                // 7e. 回归测试 2：强力模式高频反向不饿死（15ms 间隔连续上滑必须在 1190ms 内翻转放行）
+                strongFilter.Reset();
+                bool reg2 = strongFilter.ShouldPass(-120, 0x01u, 1000, true, out blk)
+                    && strongFilter.ShouldPass(-120, 0x01u, 1020, true, out blk)
+                    && strongFilter.ShouldPass(-120, 0x01u, 1040, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 1130, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 1145, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 1160, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 1175, true, out blk)
+                    && strongFilter.ShouldPass(120, 0x01u, 1190, true, out blk);
+
+                // 7f. 回归测试 3：反转途中混入单次旧方向毛刺不被死锁陷阱拖住
+                strongFilter.Reset();
+                bool reg3 = strongFilter.ShouldPass(-120, 0x01u, 0, true, out blk)
+                    && strongFilter.ShouldPass(-120, 0x01u, 25, true, out blk)
+                    && strongFilter.ShouldPass(-120, 0x01u, 50, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 140, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 175, true, out blk)
+                    && !strongFilter.ShouldPass(-120, 0x01u, 200, true, out blk)
+                    && strongFilter.ShouldPass(120, 0x01u, 230, true, out blk)
+                    && !strongFilter.ShouldPass(-120, 0x01u, 260, true, out blk)
+                    && strongFilter.ShouldPass(120, 0x01u, 290, true, out blk);
+
+                // 7g. 回归测试 4：闲置后首格误碰毛刺，60ms 内可顺畅纠正到正确方向
+                strongFilter.Reset();
+                bool reg4 = strongFilter.ShouldPass(-120, 0x01u, 0, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 30, true, out blk)
+                    && strongFilter.ShouldPass(120, 0x01u, 60, true, out blk);
+
+                // 7h. 回归测试 5：持续同向滚动中夹杂孤立毛刺不会误翻转方向
+                strongFilter.Reset();
+                long t = 1000;
+                bool reg5 = true;
+                for (int round = 0; round < 3; round++)
+                {
+                    reg5 = reg5 && strongFilter.ShouldPass(-120, 0x01u, t, true, out blk); t += 30;
+                    reg5 = reg5 && strongFilter.ShouldPass(-120, 0x01u, t, true, out blk); t += 30;
+                    reg5 = reg5 && strongFilter.ShouldPass(-120, 0x01u, t, true, out blk); t += 100;
+                    reg5 = reg5 && !strongFilter.ShouldPass(120, 0x01u, t, true, out blk); t += 40;
+                }
+
+                bool regressionOk = reg1 && reg2 && reg3 && reg4 && reg5;
+                filterOk = filterOk && regressionOk;
+
                 bool hookStartOk = false;
                 bool hookStopOk = false;
                 using (WheelAntiBounceEngine eng = new WheelAntiBounceEngine())
@@ -4410,8 +4529,8 @@ namespace ToDeskModPlus
                     hookStopOk = !eng.IsHookActive;
                 }
 
-                sb.AppendLine(string.Format("WheelAntiBounce: FilterLogic={0}, HookStart={1}, HookStop={2}",
-                    filterOk, hookStartOk, hookStopOk));
+                sb.AppendLine(string.Format("WheelAntiBounce: FilterLogic={0}(Reg={1}), HookStart={2}, HookStop={3}",
+                    filterOk, regressionOk, hookStartOk, hookStopOk));
 
                 if (!filterOk || !hookStartOk || !hookStopOk)
                 {
