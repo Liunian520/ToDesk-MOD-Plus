@@ -19,7 +19,16 @@ namespace ToDeskPrivacyScreen
         public const int WM_HOTKEY = 0x0312;
         public const int WM_SYSCOMMAND = 0x0112;
         public const int WM_DPICHANGED = 0x02E0;
+        public const int WM_WINDOWPOSCHANGED = 0x0047;
         public const int SC_MONITORPOWER = 0xF170;
+
+        public const uint GW_HWNDPREV = 3;
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint EVENT_OBJECT_SHOW = 0x8002;
+        public const uint EVENT_OBJECT_REORDER = 0x8004;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+        public const int OBJID_WINDOW = 0;
 
         public const int MONITOR_ON = -1;
         public const int MONITOR_OFF = 2;
@@ -59,6 +68,7 @@ namespace ToDeskPrivacyScreen
 
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+        public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT
@@ -106,6 +116,66 @@ namespace ToDeskPrivacyScreen
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool GetWindowBand(IntPtr hWnd, out uint pdwBand);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        public static uint TryGetWindowBand(IntPtr hWnd)
+        {
+            try
+            {
+                uint band;
+                if (GetWindowBand(hWnd, out band) && band != 0)
+                {
+                    return band;
+                }
+            }
+            catch
+            {
+            }
+            return 1;
+        }
+
+        public static bool HasVisibleSameBandWindowAbove(IntPtr hWnd, HashSet<IntPtr> allowedHandles)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            uint myBand = TryGetWindowBand(hWnd);
+            IntPtr cur = GetWindow(hWnd, GW_HWNDPREV);
+            int steps = 0;
+            while (cur != IntPtr.Zero && steps < 256)
+            {
+                steps++;
+                if ((allowedHandles == null || !allowedHandles.Contains(cur)) && IsWindowVisible(cur))
+                {
+                    RECT rc;
+                    if (GetWindowRect(cur, out rc))
+                    {
+                        int w = rc.Right - rc.Left;
+                        int h = rc.Bottom - rc.Top;
+                        if (w > 2 && h > 2)
+                        {
+                            uint otherBand = TryGetWindowBand(cur);
+                            if (otherBand <= myBand)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDPREV);
+            }
+            return false;
+        }
 
         [DllImport("user32.dll")]
         public static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lParam);
@@ -943,6 +1013,9 @@ namespace ToDeskPrivacyScreen
         private Image customImage;
         private Image wallpaperImage;
         private string lockText = "系统已锁定 · 请勿操作";
+        private int lastForceTopTick = 0;
+        private bool retopQueued = false;
+        private HashSet<IntPtr> siblingOverlays;
 
         public OverlayForm(Rectangle monitorBounds)
         {
@@ -986,6 +1059,22 @@ namespace ToDeskPrivacyScreen
                 return;
             }
             base.WndProc(ref m);
+            if (m.Msg == Native.WM_WINDOWPOSCHANGED)
+            {
+                if (this.Visible && !retopQueued && unchecked(Environment.TickCount - lastForceTopTick) >= 40
+                    && Native.HasVisibleSameBandWindowAbove(this.Handle, siblingOverlays))
+                {
+                    retopQueued = true;
+                    this.BeginInvoke(new MethodInvoker(delegate
+                    {
+                        retopQueued = false;
+                        if (!this.IsDisposed && this.IsHandleCreated && this.Visible)
+                        {
+                            ForceTopMost(false, siblingOverlays);
+                        }
+                    }));
+                }
+            }
         }
 
         public void SetContent(DisplayMode mode, Image customImg, ImageFitMode fit, Image wallpaperImg, string lockMsg)
@@ -1026,14 +1115,34 @@ namespace ToDeskPrivacyScreen
             Native.SetWindowPos(this.Handle, Native.HWND_TOPMOST,
                 targetBounds.Left, targetBounds.Top, targetBounds.Width, targetBounds.Height,
                 Native.SWP_NOACTIVATE);
+            lastForceTopTick = Environment.TickCount;
+        }
+
+        public void SetSiblingOverlays(HashSet<IntPtr> siblings)
+        {
+            this.siblingOverlays = siblings;
         }
 
         public void ForceTopMost()
         {
+            ForceTopMost(true, siblingOverlays);
+        }
+
+        public void ForceTopMost(bool forceUnconditional, HashSet<IntPtr> siblings)
+        {
+            if (siblings != null)
+            {
+                this.siblingOverlays = siblings;
+            }
             if (!this.IsHandleCreated || !this.Visible) return;
+            if (!forceUnconditional && !Native.HasVisibleSameBandWindowAbove(this.Handle, siblingOverlays))
+            {
+                return;
+            }
             Native.SetWindowPos(this.Handle, Native.HWND_TOPMOST,
                 targetBounds.Left, targetBounds.Top, targetBounds.Width, targetBounds.Height,
                 Native.SWP_NOACTIVATE);
+            lastForceTopTick = Environment.TickCount;
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1144,6 +1253,7 @@ namespace ToDeskPrivacyScreen
     internal class OverlayManager : IDisposable
     {
         private List<OverlayForm> overlays = new List<OverlayForm>();
+        private HashSet<IntPtr> overlayHandles = new HashSet<IntPtr>();
         private Bitmap customBitmap;
         private Bitmap wallpaperBitmap;
         private string loadedCustomPath = string.Empty;
@@ -1250,6 +1360,22 @@ namespace ToDeskPrivacyScreen
             }
         }
 
+        private void RefreshOverlayHandles()
+        {
+            overlayHandles.Clear();
+            foreach (OverlayForm f in overlays)
+            {
+                if (f.IsHandleCreated)
+                {
+                    overlayHandles.Add(f.Handle);
+                }
+            }
+            foreach (OverlayForm f in overlays)
+            {
+                f.SetSiblingOverlays(overlayHandles);
+            }
+        }
+
         public void ShowAll()
         {
             isShowing = true;
@@ -1262,6 +1388,7 @@ namespace ToDeskPrivacyScreen
                 f.ApplyCaptureProtectionAndBounds();
                 f.Invalidate();
             }
+            RefreshOverlayHandles();
         }
 
         public void HideAll()
@@ -1276,13 +1403,19 @@ namespace ToDeskPrivacyScreen
             }
         }
 
-        public void ForceTopMostAll()
+        public void EnsureTopMostAll(bool forceUnconditional)
         {
             if (!isShowing) return;
+            RefreshOverlayHandles();
             foreach (OverlayForm f in overlays)
             {
-                f.ForceTopMost();
+                f.ForceTopMost(forceUnconditional, overlayHandles);
             }
+        }
+
+        public void ForceTopMostAll()
+        {
+            EnsureTopMostAll(true);
         }
 
         public void RefreshClockIfNeeded(DisplayMode mode)
@@ -2358,6 +2491,12 @@ namespace ToDeskPrivacyScreen
         private System.Windows.Forms.Timer pollTimer;
         private System.Windows.Forms.Timer keepAliveTimer;
         private System.Windows.Forms.Timer clockTimer;
+        private System.Windows.Forms.Timer zOrderTimer;
+
+        private Native.WinEventDelegate winEventCallback;
+        private IntPtr winEventHookForeground = IntPtr.Zero;
+        private IntPtr winEventHookShowReorder = IntPtr.Zero;
+        private int lastWinEventRetopTick = 0;
 
         private bool blanked = false;
         private bool manualOverride = false;
@@ -2437,6 +2576,18 @@ namespace ToDeskPrivacyScreen
             clockTimer.Interval = 15000;
             clockTimer.Tick += delegate { overlayManager.RefreshClockIfNeeded(config.Display); };
             clockTimer.Start();
+
+            winEventCallback = new Native.WinEventDelegate(OnWinEvent);
+            lastWinEventRetopTick = unchecked(Environment.TickCount - 1000);
+            zOrderTimer = new System.Windows.Forms.Timer();
+            zOrderTimer.Interval = 120;
+            zOrderTimer.Tick += delegate
+            {
+                if (blanked && config.Display != DisplayMode.MonitorOff && overlayManager != null)
+                {
+                    overlayManager.EnsureTopMostAll(false);
+                }
+            };
 
             ApplyAutoStart();
 
@@ -2877,6 +3028,7 @@ namespace ToDeskPrivacyScreen
                 {
                     overlayManager.ShowAll();
                 }
+                SyncZOrderGuard();
             }
 
             RefreshUiState();
@@ -3073,7 +3225,76 @@ namespace ToDeskPrivacyScreen
             }
 
             WriteLog((enable ? "开启防窥" : "恢复显示") + " (" + source + ", 模式=" + config.Display + ", 隐藏鼠标=" + (enable && config.HideCursor) + ")");
+            SyncZOrderGuard();
             RefreshUiState();
+        }
+
+        private void SyncZOrderGuard()
+        {
+            bool shouldGuard = blanked && config.Display != DisplayMode.MonitorOff;
+            if (shouldGuard)
+            {
+                if (zOrderTimer != null && !zOrderTimer.Enabled)
+                {
+                    zOrderTimer.Start();
+                }
+                if (winEventHookForeground == IntPtr.Zero && winEventCallback != null)
+                {
+                    winEventHookForeground = Native.SetWinEventHook(
+                        Native.EVENT_SYSTEM_FOREGROUND,
+                        Native.EVENT_SYSTEM_FOREGROUND,
+                        IntPtr.Zero,
+                        winEventCallback,
+                        0,
+                        0,
+                        Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+                }
+                if (winEventHookShowReorder == IntPtr.Zero && winEventCallback != null)
+                {
+                    winEventHookShowReorder = Native.SetWinEventHook(
+                        Native.EVENT_OBJECT_SHOW,
+                        Native.EVENT_OBJECT_REORDER,
+                        IntPtr.Zero,
+                        winEventCallback,
+                        0,
+                        0,
+                        Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+                }
+                if (overlayManager != null)
+                {
+                    overlayManager.EnsureTopMostAll(false);
+                }
+            }
+            else
+            {
+                if (zOrderTimer != null && zOrderTimer.Enabled)
+                {
+                    zOrderTimer.Stop();
+                }
+                if (winEventHookForeground != IntPtr.Zero)
+                {
+                    Native.UnhookWinEvent(winEventHookForeground);
+                    winEventHookForeground = IntPtr.Zero;
+                }
+                if (winEventHookShowReorder != IntPtr.Zero)
+                {
+                    Native.UnhookWinEvent(winEventHookShowReorder);
+                    winEventHookShowReorder = IntPtr.Zero;
+                }
+            }
+        }
+
+        private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            if (!blanked || config.Display == DisplayMode.MonitorOff) return;
+            if (eventType != Native.EVENT_SYSTEM_FOREGROUND && idObject != Native.OBJID_WINDOW) return;
+            int nowTick = Environment.TickCount;
+            if (unchecked(nowTick - lastWinEventRetopTick) < 40) return;
+            lastWinEventRetopTick = nowTick;
+            if (overlayManager != null)
+            {
+                overlayManager.EnsureTopMostAll(false);
+            }
         }
 
         private static void TurnOffMonitors()
@@ -3101,7 +3322,7 @@ namespace ToDeskPrivacyScreen
             }
             else
             {
-                overlayManager.ForceTopMostAll();
+                overlayManager.EnsureTopMostAll(false);
             }
         }
 
@@ -3236,6 +3457,17 @@ namespace ToDeskPrivacyScreen
             if (pollTimer != null) pollTimer.Stop();
             if (keepAliveTimer != null) keepAliveTimer.Stop();
             if (clockTimer != null) clockTimer.Stop();
+            if (zOrderTimer != null) zOrderTimer.Stop();
+            if (winEventHookForeground != IntPtr.Zero)
+            {
+                Native.UnhookWinEvent(winEventHookForeground);
+                winEventHookForeground = IntPtr.Zero;
+            }
+            if (winEventHookShowReorder != IntPtr.Zero)
+            {
+                Native.UnhookWinEvent(winEventHookShowReorder);
+                winEventHookShowReorder = IntPtr.Zero;
+            }
 
             if (blanked)
             {
@@ -3305,6 +3537,7 @@ namespace ToDeskPrivacyScreen
                 Native.SetWindowPos(probe.Handle, Native.HWND_TOPMOST,
                     testRect.X, testRect.Y, testRect.Width, testRect.Height,
                     Native.SWP_NOACTIVATE);
+                probe.Refresh();
                 Application.DoEvents();
                 Thread.Sleep(200);
 
@@ -3532,6 +3765,73 @@ namespace ToDeskPrivacyScreen
                     if (probeLockReg) { try { Native.UnregisterHotKey(hkForm.Handle, 9002); } catch { } }
                     hkForm.Dispose();
                 }
+            }
+
+            // 7. 顶层 Z 序抢占压制验证（防 TopMost 悬浮提示条遮挡）
+            OverlayForm ovProbe = null;
+            Form rivalForm = null;
+            IntPtr testHook = IntPtr.Zero;
+            try
+            {
+                Rectangle zRect = new Rectangle(120, 120, 120, 120);
+                ovProbe = new OverlayForm(zRect);
+                ovProbe.Show();
+                ovProbe.ApplyCaptureProtectionAndBounds();
+                HashSet<IntPtr> selfSet = new HashSet<IntPtr>();
+                selfSet.Add(ovProbe.Handle);
+                ovProbe.SetSiblingOverlays(selfSet);
+
+                rivalForm = new Form();
+                rivalForm.AutoScaleMode = AutoScaleMode.None;
+                rivalForm.FormBorderStyle = FormBorderStyle.None;
+                rivalForm.ShowInTaskbar = false;
+                rivalForm.StartPosition = FormStartPosition.Manual;
+                rivalForm.TopMost = true;
+                rivalForm.Bounds = zRect;
+                rivalForm.Show();
+                Native.SetWindowPos(rivalForm.Handle, Native.HWND_TOPMOST,
+                    zRect.X, zRect.Y, zRect.Width, zRect.Height, Native.SWP_NOACTIVATE);
+
+                bool aboveBefore = Native.HasVisibleSameBandWindowAbove(ovProbe.Handle, selfSet);
+                ovProbe.ForceTopMost(false, selfSet);
+                bool aboveAfter = Native.HasVisibleSameBandWindowAbove(ovProbe.Handle, selfSet);
+
+                Native.WinEventDelegate dummyCb = delegate(IntPtr hHook, uint evt, IntPtr hw, int obj, int ch, uint th, uint tm) { };
+                testHook = Native.SetWinEventHook(
+                    Native.EVENT_SYSTEM_FOREGROUND,
+                    Native.EVENT_SYSTEM_FOREGROUND,
+                    IntPtr.Zero,
+                    dummyCb,
+                    0,
+                    0,
+                    Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+                bool hookOk = testHook != IntPtr.Zero && Native.UnhookWinEvent(testHook);
+                if (hookOk) testHook = IntPtr.Zero;
+                GC.KeepAlive(dummyCb);
+
+                sb.AppendLine(string.Format("ZOrderGuard: AboveBefore={0}, AboveAfter={1}, WinEventHook={2}",
+                    aboveBefore, aboveAfter, hookOk));
+
+                if (!aboveBefore || aboveAfter || !hookOk)
+                {
+                    sb.AppendLine("[FAIL] Z-order guard failed to detect/reclaim top position or install WinEventHook.");
+                    allPassed = false;
+                }
+                else
+                {
+                    sb.AppendLine("[PASS] Z-order guard reclaimed top position over rival TopMost window and verified WinEventHook.");
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("[FAIL] ZOrderGuard exception: " + ex.Message);
+                allPassed = false;
+            }
+            finally
+            {
+                if (testHook != IntPtr.Zero) { try { Native.UnhookWinEvent(testHook); } catch { } }
+                if (rivalForm != null) { try { rivalForm.Close(); rivalForm.Dispose(); } catch { } }
+                if (ovProbe != null) { try { ovProbe.Hide(); ovProbe.Dispose(); } catch { } }
             }
 
             sb.AppendLine("OVERALL: " + (allPassed ? "PASS" : "FAIL"));
