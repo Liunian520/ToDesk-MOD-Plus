@@ -9,8 +9,8 @@ if (-not $csc) {
     exit 1
 }
 
-$src = Join-Path $PSScriptRoot 'ToDeskPrivacyScreen.cs'
-$out = Join-Path $PSScriptRoot 'ToDeskPrivacyScreen.exe'
+$src = Join-Path $PSScriptRoot 'ToDesk MOD+.cs'
+$out = Join-Path $PSScriptRoot 'ToDesk MOD+.exe'
 
 if (-not (Test-Path $src)) {
     Write-Error "未找到源码文件：$src"

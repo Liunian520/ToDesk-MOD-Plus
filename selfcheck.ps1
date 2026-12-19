@@ -1,13 +1,13 @@
 ﻿$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$exe = Join-Path $PSScriptRoot 'ToDeskPrivacyScreen.exe'
+$exe = Join-Path $PSScriptRoot 'ToDesk MOD+.exe'
 if (-not (Test-Path $exe)) {
     Write-Error "未找到可执行文件：$exe，请先运行 build.ps1。"
     exit 1
 }
 
-$outFile = Join-Path $env:TEMP ("todesk_privacy_selfcheck_{0}.txt" -f ([guid]::NewGuid().ToString('N')))
+$outFile = Join-Path $env:TEMP ("todesk_mod_plus_selfcheck_{0}.txt" -f ([guid]::NewGuid().ToString('N')))
 if (Test-Path $outFile) { Remove-Item $outFile -Force }
 
 $proc = Start-Process -FilePath $exe -ArgumentList @('--self-test', $outFile) -Wait -PassThru

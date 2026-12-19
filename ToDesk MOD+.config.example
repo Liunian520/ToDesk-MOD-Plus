@@ -1,7 +1,7 @@
 # =======================================================
-# ToDesk 隐私防窥屏 配置文件模板（UTF-8）
-# 首次运行程序会自动生成 ToDeskPrivacyScreen.config，
-# 也可将本文件复制重命名为 ToDeskPrivacyScreen.config 后修改。
+# ToDesk MOD+ 配置文件模板（UTF-8）
+# 首次运行程序会自动生成 ToDesk MOD+.config，
+# 也可将本文件复制重命名为 ToDesk MOD+.config 后修改。
 # =======================================================
 # 检测模式：ToDeskAuto(ToDesk智能自动,推荐) / Window(窗口规则) / Process(进程) / Manual(手动)
 Mode=ToDeskAuto
@@ -48,3 +48,10 @@ Hotkey=Control+Alt+B
 UnlockHotkey=F9
 # 一键锁定黑屏热键 - 联合按键（例如 Control+Alt+L，留空禁用）
 LockHotkey=Control+Alt+L
+
+# 远控鼠标滚轮防回跳（默认开启）：1 / 0
+WheelFixEnabled=1
+# 滚轮防回跳强度：Standard(均衡,推荐) / Fast(极速,2格反滚) / Strong(强力)
+WheelFixPreset=Standard
+# 滚轮过滤范围：1=仅远控注入滚轮(推荐,不影响本机鼠标) / 0=全部滚轮
+WheelFixOnlyInjected=1

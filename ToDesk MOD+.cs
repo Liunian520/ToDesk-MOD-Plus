@@ -12,10 +12,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace ToDeskPrivacyScreen
+namespace ToDeskModPlus
 {
     internal static class Native
     {
+        public const int WH_MOUSE_LL = 14;
+        public const int WM_MOUSEWHEEL = 0x020A;
+        public const int WM_QUIT = 0x0012;
+        public const uint PM_NOREMOVE = 0x0000;
         public const int WM_HOTKEY = 0x0312;
         public const int WM_SYSCOMMAND = 0x0112;
         public const int WM_DPICHANGED = 0x02E0;
@@ -68,7 +72,26 @@ namespace ToDeskPrivacyScreen
 
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+        public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
         public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public POINT pt;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT
@@ -219,6 +242,36 @@ namespace ToDeskPrivacyScreen
         [DllImport("Magnification.dll", SetLastError = true)]
         public static extern bool MagShowSystemCursor(bool fShowCursor);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+        [DllImport("user32.dll")]
+        public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        [DllImport("user32.dll")]
+        public static extern bool TranslateMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool PostThreadMessage(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
+
         public static void InitDpiAwareness()
         {
             try
@@ -316,6 +369,361 @@ namespace ToDeskPrivacyScreen
         Stretch
     }
 
+    internal enum WheelFilterPreset
+    {
+        Mild = 0,
+        Standard = 1,
+        Strong = 2
+    }
+
+    internal sealed class WheelFilterProfile
+    {
+        public readonly WheelFilterPreset Preset;
+        public readonly string Key;
+        public readonly string DisplayName;
+        public readonly long InBurstGlitchMs;
+        public readonly long OppClusterMs;
+        public readonly int ReverseConfirmCount;
+        public readonly long IdleResetMs;
+        public readonly long TentativeIdleMs;
+
+        public WheelFilterProfile(
+            WheelFilterPreset preset,
+            string key,
+            string displayName,
+            long inBurstGlitchMs,
+            long oppClusterMs,
+            int reverseConfirmCount,
+            long idleResetMs,
+            long tentativeIdleMs)
+        {
+            Preset = preset;
+            Key = key;
+            DisplayName = displayName;
+            InBurstGlitchMs = inBurstGlitchMs;
+            OppClusterMs = oppClusterMs;
+            ReverseConfirmCount = reverseConfirmCount;
+            IdleResetMs = idleResetMs;
+            TentativeIdleMs = tentativeIdleMs;
+        }
+
+        public static WheelFilterProfile FromPreset(WheelFilterPreset preset)
+        {
+            switch (preset)
+            {
+                case WheelFilterPreset.Mild:
+                    return new WheelFilterProfile(WheelFilterPreset.Mild, "Fast", "极速", 85, 15, 2, 550, 180);
+                case WheelFilterPreset.Strong:
+                    return new WheelFilterProfile(WheelFilterPreset.Strong, "Strong", "强力", 120, 30, 3, 750, 220);
+                case WheelFilterPreset.Standard:
+                default:
+                    return new WheelFilterProfile(WheelFilterPreset.Standard, "Standard", "均衡", 70, 15, 3, 520, 180);
+            }
+        }
+
+        public static WheelFilterPreset ParsePreset(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return WheelFilterPreset.Standard;
+            string v = value.Trim();
+            if (string.Equals(v, "Mild", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(v, "Fast", StringComparison.OrdinalIgnoreCase))
+            {
+                return WheelFilterPreset.Mild;
+            }
+            if (string.Equals(v, "Strong", StringComparison.OrdinalIgnoreCase))
+            {
+                return WheelFilterPreset.Strong;
+            }
+            return WheelFilterPreset.Standard;
+        }
+    }
+
+    /// <summary>
+    /// Stateful anti-bounce filter for remote-injected mouse wheel events.
+    /// Hook callback path: zero allocations, zero locks.
+    /// </summary>
+    internal sealed class WheelAntiBounceFilter
+    {
+        private WheelFilterProfile _profile;
+        private int _lockedDir;
+        private long _lastAcceptedMs;
+        private int _pendingOppCount;
+        private long _lastOppMs;
+        private int _dirStreak;
+
+        public WheelAntiBounceFilter(WheelFilterProfile profile)
+        {
+            _profile = profile ?? WheelFilterProfile.FromPreset(WheelFilterPreset.Standard);
+        }
+
+        public void SetProfile(WheelFilterProfile profile)
+        {
+            _profile = profile ?? WheelFilterProfile.FromPreset(WheelFilterPreset.Standard);
+            Reset();
+        }
+
+        public void Reset()
+        {
+            _lockedDir = 0;
+            _lastAcceptedMs = 0;
+            _pendingOppCount = 0;
+            _lastOppMs = 0;
+            _dirStreak = 0;
+        }
+
+        public bool ShouldPass(int delta, uint flags, long nowMs, bool onlyInjected, out bool blocked)
+        {
+            blocked = false;
+            if (delta == 0)
+            {
+                return true;
+            }
+            if (onlyInjected && (flags & 0x03u) == 0u)
+            {
+                return true;
+            }
+
+            WheelFilterProfile p = _profile;
+            int dir = delta > 0 ? 1 : -1;
+            long curIdle = (_dirStreak >= 3) ? p.IdleResetMs : p.TentativeIdleMs;
+
+            if (_lockedDir == 0 || (nowMs - _lastAcceptedMs) > curIdle)
+            {
+                _lockedDir = dir;
+                _lastAcceptedMs = nowMs;
+                _pendingOppCount = 0;
+                _lastOppMs = 0;
+                _dirStreak = 1;
+                return true;
+            }
+
+            if (dir == _lockedDir)
+            {
+                _lastAcceptedMs = nowMs;
+                _pendingOppCount = 0;
+                _dirStreak++;
+                return true;
+            }
+
+            long sinceAccepted = nowMs - _lastAcceptedMs;
+            if (sinceAccepted <= p.InBurstGlitchMs)
+            {
+                _lastOppMs = nowMs;
+                blocked = true;
+                return false;
+            }
+
+            if (_pendingOppCount == 0 || (nowMs - _lastOppMs) >= p.OppClusterMs)
+            {
+                _pendingOppCount++;
+            }
+            _lastOppMs = nowMs;
+
+            int need = (_dirStreak >= 3) ? p.ReverseConfirmCount : 1;
+            if (_pendingOppCount >= need)
+            {
+                _lockedDir = dir;
+                _lastAcceptedMs = nowMs;
+                _pendingOppCount = 0;
+                _dirStreak = 1;
+                return true;
+            }
+
+            blocked = true;
+            return false;
+        }
+    }
+
+    internal sealed class WheelAntiBounceEngine : IDisposable
+    {
+        private readonly WheelAntiBounceFilter _filter;
+        private readonly Stopwatch _clock;
+        private readonly object _lifecycleLock = new object();
+
+        private volatile bool _enabled = true;
+        private volatile bool _onlyInjected = true;
+        private volatile WheelFilterProfile _activeProfile = WheelFilterProfile.FromPreset(WheelFilterPreset.Standard);
+        private int _resetFlag = 0;
+
+        private long _totalInjected;
+        private long _blockedCount;
+
+        private Thread _hookThread;
+        private volatile uint _hookThreadId;
+        private volatile bool _hookActive;
+        private IntPtr _hookHandle = IntPtr.Zero;
+        private Native.LowLevelMouseProc _hookProc;
+
+        public WheelAntiBounceEngine()
+        {
+            _filter = new WheelAntiBounceFilter(_activeProfile);
+            _clock = Stopwatch.StartNew();
+        }
+
+        public bool IsHookActive
+        {
+            get { return _hookActive; }
+        }
+
+        public long TotalInjected
+        {
+            get { return Interlocked.Read(ref _totalInjected); }
+        }
+
+        public long BlockedCount
+        {
+            get { return Interlocked.Read(ref _blockedCount); }
+        }
+
+        public bool StartHook()
+        {
+            lock (_lifecycleLock)
+            {
+                if (_hookThread != null && _hookThread.IsAlive && _hookActive)
+                {
+                    return true;
+                }
+                StopHookInternal();
+
+                using (ManualResetEvent readyEvent = new ManualResetEvent(false))
+                {
+                    bool installed = false;
+                    _hookThread = new Thread(delegate()
+                    {
+                        Native.MSG msg;
+                        _hookThreadId = Native.GetCurrentThreadId();
+                        Native.PeekMessage(out msg, IntPtr.Zero, 0, 0, Native.PM_NOREMOVE);
+
+                        _hookProc = HookCallback;
+                        _hookHandle = Native.SetWindowsHookEx(
+                            Native.WH_MOUSE_LL,
+                            _hookProc,
+                            Native.GetModuleHandle(null),
+                            0);
+                        installed = (_hookHandle != IntPtr.Zero);
+                        _hookActive = installed;
+                        readyEvent.Set();
+
+                        if (!installed)
+                        {
+                            _hookThreadId = 0;
+                            return;
+                        }
+
+                        try
+                        {
+                            int ret;
+                            while ((ret = Native.GetMessage(out msg, IntPtr.Zero, 0, 0)) > 0)
+                            {
+                                Native.TranslateMessage(ref msg);
+                                Native.DispatchMessage(ref msg);
+                            }
+                        }
+                        finally
+                        {
+                            if (_hookHandle != IntPtr.Zero)
+                            {
+                                Native.UnhookWindowsHookEx(_hookHandle);
+                                _hookHandle = IntPtr.Zero;
+                            }
+                            _hookActive = false;
+                            _hookThreadId = 0;
+                        }
+                    });
+                    _hookThread.IsBackground = true;
+                    _hookThread.Priority = ThreadPriority.AboveNormal;
+                    _hookThread.Name = "WheelHookThread";
+                    _hookThread.Start();
+
+                    readyEvent.WaitOne(2000);
+                    return installed;
+                }
+            }
+        }
+
+        public void StopHook()
+        {
+            lock (_lifecycleLock)
+            {
+                StopHookInternal();
+            }
+        }
+
+        private void StopHookInternal()
+        {
+            Thread t = _hookThread;
+            uint tid = _hookThreadId;
+            if (tid != 0)
+            {
+                Native.PostThreadMessage(tid, Native.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            }
+            if (t != null && t.IsAlive)
+            {
+                t.Join(1500);
+            }
+            _hookThread = null;
+            _hookActive = false;
+            _hookThreadId = 0;
+        }
+
+        public bool ApplySettings(bool enabled, WheelFilterPreset preset, bool onlyInjected)
+        {
+            _enabled = enabled;
+            _onlyInjected = onlyInjected;
+            _activeProfile = WheelFilterProfile.FromPreset(preset);
+            Interlocked.Exchange(ref _resetFlag, 1);
+            if (enabled)
+            {
+                return StartHook();
+            }
+            StopHook();
+            return true;
+        }
+
+        public void ResetStats()
+        {
+            Interlocked.Exchange(ref _totalInjected, 0);
+            Interlocked.Exchange(ref _blockedCount, 0);
+        }
+
+        private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && wParam.ToInt32() == Native.WM_MOUSEWHEEL)
+            {
+                if (Interlocked.Exchange(ref _resetFlag, 0) != 0)
+                {
+                    _filter.SetProfile(_activeProfile);
+                }
+
+                int mouseData = Marshal.ReadInt32(lParam, 8);
+                uint flags = unchecked((uint)Marshal.ReadInt32(lParam, 12));
+                int delta = unchecked((short)((uint)mouseData >> 16));
+
+                if ((flags & 0x03u) != 0u)
+                {
+                    Interlocked.Increment(ref _totalInjected);
+                }
+
+                if (_enabled && delta != 0)
+                {
+                    bool blocked;
+                    bool pass = _filter.ShouldPass(delta, flags, _clock.ElapsedMilliseconds, _onlyInjected, out blocked);
+                    if (!pass && blocked)
+                    {
+                        Interlocked.Increment(ref _blockedCount);
+                        return (IntPtr)1;
+                    }
+                }
+            }
+            return Native.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+        }
+
+        public void Dispose()
+        {
+            StopHook();
+        }
+    }
+
     internal class Config
     {
         public DetectMode Mode = DetectMode.ToDeskAuto;
@@ -334,6 +742,10 @@ namespace ToDeskPrivacyScreen
         public bool LearnMode = false;
         public bool ShowPanelOnStart = true;
         public bool HideCursor = true;
+
+        public bool WheelFixEnabled = true;
+        public WheelFilterPreset WheelFixPreset = WheelFilterPreset.Standard;
+        public bool WheelFixOnlyInjected = true;
 
         public uint HotkeyModifiers = Native.MOD_CONTROL | Native.MOD_ALT;
         public uint HotkeyKey = (uint)Keys.B;
@@ -448,6 +860,15 @@ namespace ToDeskPrivacyScreen
                         break;
                     case "hidecursor":
                         c.HideCursor = ParseBool(val);
+                        break;
+                    case "wheelfixenabled":
+                        c.WheelFixEnabled = ParseBool(val);
+                        break;
+                    case "wheelfixpreset":
+                        c.WheelFixPreset = WheelFilterProfile.ParsePreset(val);
+                        break;
+                    case "wheelfixonlyinjected":
+                        c.WheelFixOnlyInjected = ParseBool(val);
                         break;
                     case "hotkey":
                         if (val.Length == 0)
@@ -792,7 +1213,7 @@ namespace ToDeskPrivacyScreen
         {
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("# =======================================================");
-            sb.AppendLine("# ToDesk 隐私防窥屏 配置文件（UTF-8）");
+            sb.AppendLine("# ToDesk MOD+ 配置文件（UTF-8）");
             sb.AppendLine("# =======================================================");
             sb.AppendLine("# 检测模式：ToDeskAuto(ToDesk智能自动,推荐) / Window(窗口规则) / Process(进程) / Manual(手动)");
             sb.AppendLine("Mode=" + Mode.ToString());
@@ -858,6 +1279,13 @@ namespace ToDeskPrivacyScreen
             sb.AppendLine("UnlockHotkey=" + FormatUnlockHotkey());
             sb.AppendLine("# 一键锁定黑屏热键 - 联合按键（例如 Control+Alt+L，留空禁用）");
             sb.AppendLine("LockHotkey=" + FormatLockHotkey());
+            sb.AppendLine();
+            sb.AppendLine("# 远控鼠标滚轮防回跳（默认开启）：1 / 0");
+            sb.AppendLine("WheelFixEnabled=" + (WheelFixEnabled ? "1" : "0"));
+            sb.AppendLine("# 滚轮防回跳强度：Standard(均衡,推荐) / Fast(极速,2格反滚) / Strong(强力)");
+            sb.AppendLine("WheelFixPreset=" + WheelFilterProfile.FromPreset(WheelFixPreset).Key);
+            sb.AppendLine("# 滚轮过滤范围：1=仅远控注入滚轮(推荐,不影响本机鼠标) / 0=全部滚轮");
+            sb.AppendLine("WheelFixOnlyInjected=" + (WheelFixOnlyInjected ? "1" : "0"));
 
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
@@ -1783,7 +2211,7 @@ namespace ToDeskPrivacyScreen
             this.toggleMods = currentConfig.HotkeyModifiers;
             this.toggleKey = currentConfig.HotkeyKey;
 
-            this.Text = "快捷键设置 - ToDesk 隐私防窥屏";
+            this.Text = "快捷键设置 - ToDesk MOD+";
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
             this.MinimizeBox = false;
@@ -2177,6 +2605,8 @@ namespace ToDeskPrivacyScreen
         private ComboBox fitCombo;
         private Label imagePathLabel;
         private CheckBox chkHideCursor;
+        private CheckBox chkWheelFix;
+        private ComboBox wheelPresetCombo;
         private Label hotkeySummaryLabel;
         private Button btnHotkeySettings;
         private Label hintLabel;
@@ -2192,7 +2622,7 @@ namespace ToDeskPrivacyScreen
         public ControlPanel(AppContext owner)
         {
             this.owner = owner;
-            this.Text = "ToDesk 隐私防窥屏";
+            this.Text = "ToDesk MOD+";
             this.FormBorderStyle = FormBorderStyle.FixedToolWindow;
             this.StartPosition = FormStartPosition.Manual;
             this.TopMost = true;
@@ -2201,7 +2631,7 @@ namespace ToDeskPrivacyScreen
             dpiScale = DpiHelper.GetScale();
             this.Font = new Font("Microsoft YaHei UI", 9f);
             this.BackColor = Color.FromArgb(248, 249, 251);
-            this.ClientSize = new Size(S(388), S(354));
+            this.ClientSize = new Size(S(388), S(388));
 
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
             this.Location = new Point(wa.Right - this.Width - S(16), wa.Top + S(16));
@@ -2297,15 +2727,42 @@ namespace ToDeskPrivacyScreen
                 this.owner.SetHideCursor(chkHideCursor.Checked);
             };
 
+            chkWheelFix = new CheckBox();
+            chkWheelFix.Location = new Point(S(16), S(276));
+            chkWheelFix.Size = new Size(S(232), S(24));
+            chkWheelFix.Font = new Font("Microsoft YaHei UI", 8.5f);
+            chkWheelFix.ForeColor = Color.FromArgb(40, 46, 56);
+            chkWheelFix.Text = "远控滚轮防回跳（已拦 0）";
+            chkWheelFix.CheckedChanged += delegate
+            {
+                if (suppressEvents || this.owner == null) return;
+                this.owner.SetWheelFixEnabled(chkWheelFix.Checked);
+            };
+
+            wheelPresetCombo = new ComboBox();
+            wheelPresetCombo.Location = new Point(S(256), S(275));
+            wheelPresetCombo.Size = new Size(S(116), S(26));
+            wheelPresetCombo.Font = new Font("Microsoft YaHei UI", 8.5f);
+            wheelPresetCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            wheelPresetCombo.Items.AddRange(new object[] { "均衡(推荐)", "极速(2格反滚)", "强力" });
+            wheelPresetCombo.SelectedIndexChanged += delegate
+            {
+                if (suppressEvents || this.owner == null) return;
+                WheelFilterPreset preset = WheelFilterPreset.Standard;
+                if (wheelPresetCombo.SelectedIndex == 1) preset = WheelFilterPreset.Mild;
+                else if (wheelPresetCombo.SelectedIndex == 2) preset = WheelFilterPreset.Strong;
+                this.owner.SetWheelFixPreset(preset);
+            };
+
             hotkeySummaryLabel = new Label();
-            hotkeySummaryLabel.Location = new Point(S(16), S(278));
+            hotkeySummaryLabel.Location = new Point(S(16), S(310));
             hotkeySummaryLabel.Size = new Size(S(254), S(42));
             hotkeySummaryLabel.Font = new Font("Microsoft YaHei UI", 8.5f);
             hotkeySummaryLabel.ForeColor = Color.FromArgb(60, 68, 80);
             hotkeySummaryLabel.TextAlign = ContentAlignment.MiddleLeft;
 
             btnHotkeySettings = new Button();
-            btnHotkeySettings.Location = new Point(S(278), S(282));
+            btnHotkeySettings.Location = new Point(S(278), S(314));
             btnHotkeySettings.Size = new Size(S(94), S(34));
             btnHotkeySettings.FlatStyle = FlatStyle.Standard;
             btnHotkeySettings.Font = new Font("Microsoft YaHei UI", 8.5f);
@@ -2313,7 +2770,7 @@ namespace ToDeskPrivacyScreen
             btnHotkeySettings.Click += delegate { if (this.owner != null) this.owner.OpenHotkeySettings(); };
 
             hintLabel = new Label();
-            hintLabel.Location = new Point(S(16), S(326));
+            hintLabel.Location = new Point(S(16), S(358));
             hintLabel.Size = new Size(S(356), S(20));
             hintLabel.Font = new Font("Microsoft YaHei UI", 8f);
             hintLabel.ForeColor = Color.FromArgb(120, 128, 140);
@@ -2326,6 +2783,7 @@ namespace ToDeskPrivacyScreen
                 statusLabel, detectLabel, toggleButton, modeTitle,
                 btnBlack, btnImage, btnLock, btnMonitorOff,
                 btnPickImage, fitCombo, btnMore, imagePathLabel, chkHideCursor,
+                chkWheelFix, wheelPresetCombo,
                 hotkeySummaryLabel, btnHotkeySettings, hintLabel
             });
         }
@@ -2368,7 +2826,7 @@ namespace ToDeskPrivacyScreen
             base.OnFormClosing(e);
         }
 
-        public void UpdateState(bool blanked, Config cfg, string detectReason, bool manualOverride)
+        public void UpdateState(bool blanked, Config cfg, string detectReason, bool manualOverride, long wheelBlockedCount)
         {
             if (blanked)
             {
@@ -2405,6 +2863,11 @@ namespace ToDeskPrivacyScreen
             fitCombo.SelectedIndex = cfg.ImageFit == ImageFitMode.Fit ? 1
                 : cfg.ImageFit == ImageFitMode.Stretch ? 2 : 0;
             chkHideCursor.Checked = cfg.HideCursor;
+            chkWheelFix.Checked = cfg.WheelFixEnabled;
+            chkWheelFix.Text = string.Format("远控滚轮防回跳（已拦 {0}）", wheelBlockedCount);
+            wheelPresetCombo.SelectedIndex = cfg.WheelFixPreset == WheelFilterPreset.Mild ? 1
+                : cfg.WheelFixPreset == WheelFilterPreset.Strong ? 2 : 0;
+            wheelPresetCombo.Enabled = cfg.WheelFixEnabled;
             suppressEvents = false;
 
             if (string.IsNullOrEmpty(cfg.ImagePath))
@@ -2485,6 +2948,7 @@ namespace ToDeskPrivacyScreen
         private MessageForm messageForm;
         private OverlayManager overlayManager;
         private CursorHider cursorHider;
+        private WheelAntiBounceEngine wheelEngine;
         private ControlPanel panel;
         private HotkeySettingsDialog hotkeyDialog;
 
@@ -2520,6 +2984,13 @@ namespace ToDeskPrivacyScreen
         private ToolStripMenuItem dispMonitorOffItem;
         private ToolStripMenuItem hideCursorItem;
 
+        private ToolStripMenuItem wheelFixEnabledItem;
+        private ToolStripMenuItem wheelStrongItem;
+        private ToolStripMenuItem wheelStandardItem;
+        private ToolStripMenuItem wheelMildItem;
+        private ToolStripMenuItem wheelOnlyInjectedItem;
+        private ToolStripMenuItem wheelStatsItem;
+
         private ToolStripMenuItem modeToDeskAutoItem;
         private ToolStripMenuItem modeWindowItem;
         private ToolStripMenuItem modeProcessItem;
@@ -2531,8 +3002,8 @@ namespace ToDeskPrivacyScreen
         public AppContext()
         {
             baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            configPath = Path.Combine(baseDir, "ToDeskPrivacyScreen.config");
-            logPath = Path.Combine(baseDir, "ToDeskPrivacyScreen.log");
+            configPath = Path.Combine(baseDir, "ToDesk MOD+.config");
+            logPath = Path.Combine(baseDir, "ToDesk MOD+.log");
 
             if (!File.Exists(configPath))
             {
@@ -2543,10 +3014,16 @@ namespace ToDeskPrivacyScreen
 
             overlayManager = new OverlayManager();
             cursorHider = new CursorHider();
+            wheelEngine = new WheelAntiBounceEngine();
             string resErr;
             if (!overlayManager.ReloadResources(config, baseDir, out resErr) && !string.IsNullOrEmpty(resErr))
             {
                 WriteLog(resErr);
+            }
+
+            if (!wheelEngine.ApplySettings(config.WheelFixEnabled, config.WheelFixPreset, config.WheelFixOnlyInjected))
+            {
+                WriteLog("远控滚轮防回跳钩子安装失败");
             }
 
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
@@ -2599,7 +3076,8 @@ namespace ToDeskPrivacyScreen
 
             PollDetection();
             RefreshUiState();
-            WriteLog("程序已启动，Mode=" + config.Mode + " DisplayMode=" + config.Display);
+            WriteLog(string.Format("程序已启动，Mode={0} DisplayMode={1} WheelFix={2}({3})",
+                config.Mode, config.Display, config.WheelFixEnabled, config.WheelFixPreset));
         }
 
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
@@ -2704,6 +3182,39 @@ namespace ToDeskPrivacyScreen
             hideCursorItem = new ToolStripMenuItem("防窥时隐藏本机鼠标");
             hideCursorItem.Click += delegate { ToggleHideCursor(); };
 
+            ToolStripMenuItem wheelMenu = new ToolStripMenuItem("远控滚轮防回跳");
+            wheelFixEnabledItem = new ToolStripMenuItem("启用远控滚轮防回跳");
+            wheelFixEnabledItem.Click += delegate { SetWheelFixEnabled(!config.WheelFixEnabled); };
+
+            wheelStandardItem = new ToolStripMenuItem("均衡（推荐 · 520ms 解锁 · 100% 防回跳）");
+            wheelMildItem = new ToolStripMenuItem("极速（2 格反滚 · 550ms 解锁 · 超快切换）");
+            wheelStrongItem = new ToolStripMenuItem("强力（750ms 解锁 · 针对重度抖动）");
+            wheelStandardItem.Click += delegate { SetWheelFixPreset(WheelFilterPreset.Standard); };
+            wheelMildItem.Click += delegate { SetWheelFixPreset(WheelFilterPreset.Mild); };
+            wheelStrongItem.Click += delegate { SetWheelFixPreset(WheelFilterPreset.Strong); };
+
+            wheelOnlyInjectedItem = new ToolStripMenuItem("仅过滤远控注入滚轮（推荐）");
+            wheelOnlyInjectedItem.Click += delegate { SetWheelFixOnlyInjected(!config.WheelFixOnlyInjected); };
+
+            wheelStatsItem = new ToolStripMenuItem("已拦截回跳: 0 次");
+            wheelStatsItem.Enabled = false;
+
+            ToolStripMenuItem wheelResetStatsItem = new ToolStripMenuItem("重置拦截计数");
+            wheelResetStatsItem.Click += delegate { ResetWheelStats(); };
+
+            wheelMenu.DropDownItems.AddRange(new ToolStripItem[]
+            {
+                wheelFixEnabledItem,
+                new ToolStripSeparator(),
+                wheelStandardItem,
+                wheelMildItem,
+                wheelStrongItem,
+                new ToolStripSeparator(),
+                wheelOnlyInjectedItem,
+                wheelStatsItem,
+                wheelResetStatsItem
+            });
+
             ToolStripMenuItem modeMenu = new ToolStripMenuItem("自动检测模式");
             modeToDeskAutoItem = new ToolStripMenuItem("ToDesk 智能自动（推荐）");
             modeWindowItem = new ToolStripMenuItem("窗口关键字/类名模式");
@@ -2747,6 +3258,7 @@ namespace ToDeskPrivacyScreen
                 dispMenu,
                 pickImageItem,
                 hideCursorItem,
+                wheelMenu,
                 new ToolStripSeparator(),
                 modeMenu,
                 resetOverrideItem,
@@ -2762,7 +3274,7 @@ namespace ToDeskPrivacyScreen
 
             tray = new NotifyIcon();
             tray.Icon = idleIcon;
-            tray.Text = "ToDesk 隐私防窥屏";
+            tray.Text = "ToDesk MOD+";
             tray.Visible = true;
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += delegate { ToggleBlank(); };
@@ -3007,7 +3519,7 @@ namespace ToDeskPrivacyScreen
                 WriteLog(err);
                 if (newMode == DisplayMode.Image)
                 {
-                    MessageBox.Show(err + "\n将暂时显示纯黑屏。", "ToDesk 隐私防窥屏",
+                    MessageBox.Show(err + "\n将暂时显示纯黑屏。", "ToDesk MOD+",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
@@ -3048,6 +3560,54 @@ namespace ToDeskPrivacyScreen
             {
                 if (enable) cursorHider.Hide();
                 else cursorHider.Show();
+            }
+            RefreshUiState();
+        }
+
+        internal void SetWheelFixEnabled(bool enable)
+        {
+            if (config.WheelFixEnabled == enable) return;
+            config.WheelFixEnabled = enable;
+            config.Save(configPath);
+            if (wheelEngine != null && !wheelEngine.ApplySettings(config.WheelFixEnabled, config.WheelFixPreset, config.WheelFixOnlyInjected))
+            {
+                WriteLog("启用远控滚轮防回跳钩子失败");
+            }
+            WriteLog("远控滚轮防回跳: " + (enable ? "已开启" : "已暂停") + " (" + config.WheelFixPreset + ")");
+            RefreshUiState();
+        }
+
+        internal void SetWheelFixPreset(WheelFilterPreset preset)
+        {
+            if (config.WheelFixPreset == preset) return;
+            config.WheelFixPreset = preset;
+            config.Save(configPath);
+            if (wheelEngine != null)
+            {
+                wheelEngine.ApplySettings(config.WheelFixEnabled, config.WheelFixPreset, config.WheelFixOnlyInjected);
+            }
+            WriteLog("切换滚轮防回跳强度: " + preset);
+            RefreshUiState();
+        }
+
+        internal void SetWheelFixOnlyInjected(bool onlyInjected)
+        {
+            if (config.WheelFixOnlyInjected == onlyInjected) return;
+            config.WheelFixOnlyInjected = onlyInjected;
+            config.Save(configPath);
+            if (wheelEngine != null)
+            {
+                wheelEngine.ApplySettings(config.WheelFixEnabled, config.WheelFixPreset, config.WheelFixOnlyInjected);
+            }
+            WriteLog("切换滚轮过滤范围: " + (onlyInjected ? "仅远控注入" : "全部滚轮"));
+            RefreshUiState();
+        }
+
+        private void ResetWheelStats()
+        {
+            if (wheelEngine != null)
+            {
+                wheelEngine.ResetStats();
             }
             RefreshUiState();
         }
@@ -3144,11 +3704,15 @@ namespace ToDeskPrivacyScreen
                     string exePath = "\"" + Application.ExecutablePath + "\"";
                     if (config.AutoStart)
                     {
-                        key.SetValue("ToDeskPrivacyScreen", exePath);
+                        key.SetValue("ToDesk MOD+", exePath);
+                        key.DeleteValue("ToDeskPrivacyScreen", false);
+                        key.DeleteValue("ToDeskWheelFix", false);
                     }
                     else
                     {
+                        key.DeleteValue("ToDesk MOD+", false);
                         key.DeleteValue("ToDeskPrivacyScreen", false);
+                        key.DeleteValue("ToDeskWheelFix", false);
                     }
                 }
             }
@@ -3424,6 +3988,18 @@ namespace ToDeskPrivacyScreen
                 dispMonitorOffItem.Checked = config.Display == DisplayMode.MonitorOff;
                 if (hideCursorItem != null) hideCursorItem.Checked = config.HideCursor;
 
+                if (wheelFixEnabledItem != null)
+                {
+                    wheelFixEnabledItem.Checked = config.WheelFixEnabled;
+                    wheelStrongItem.Checked = config.WheelFixPreset == WheelFilterPreset.Strong;
+                    wheelStandardItem.Checked = config.WheelFixPreset == WheelFilterPreset.Standard;
+                    wheelMildItem.Checked = config.WheelFixPreset == WheelFilterPreset.Mild;
+                    wheelOnlyInjectedItem.Checked = config.WheelFixOnlyInjected;
+                    long blk = wheelEngine != null ? wheelEngine.BlockedCount : 0;
+                    long tot = wheelEngine != null ? wheelEngine.TotalInjected : 0;
+                    wheelStatsItem.Text = string.Format("已拦截回跳: {0} 次 (远控总计 {1})", blk, tot);
+                }
+
                 modeToDeskAutoItem.Checked = config.Mode == DetectMode.ToDeskAuto;
                 modeWindowItem.Checked = config.Mode == DetectMode.Window;
                 modeProcessItem.Checked = config.Mode == DetectMode.Process;
@@ -3436,16 +4012,17 @@ namespace ToDeskPrivacyScreen
             if (tray != null)
             {
                 tray.Icon = blanked ? activeIcon : idleIcon;
-                string tip = string.Format("ToDesk防窥: {0} | {1}",
-                    blanked ? "已开启" : "未开启",
-                    lastDetectReason);
+                string tip = string.Format("ToDesk MOD+: 防窥{0} · 防回跳{1}",
+                    blanked ? "已开" : "未开",
+                    config.WheelFixEnabled ? "开" : "关");
                 if (tip.Length > 63) tip = tip.Substring(0, 63);
                 tray.Text = tip;
             }
 
             if (panel != null && !panel.IsDisposed)
             {
-                panel.UpdateState(blanked, config, lastDetectReason, manualOverride);
+                long wheelBlocked = wheelEngine != null ? wheelEngine.BlockedCount : 0;
+                panel.UpdateState(blanked, config, lastDetectReason, manualOverride, wheelBlocked);
             }
         }
 
@@ -3476,6 +4053,7 @@ namespace ToDeskPrivacyScreen
             }
 
             if (cursorHider != null) cursorHider.Dispose();
+            if (wheelEngine != null) wheelEngine.Dispose();
             UnregisterAllHotkeys();
 
             if (tray != null)
@@ -3501,7 +4079,7 @@ namespace ToDeskPrivacyScreen
             StringBuilder sb = new StringBuilder();
             bool allPassed = true;
 
-            sb.AppendLine("=== ToDeskPrivacyScreen Self-Check ===");
+            sb.AppendLine("=== ToDesk MOD+ Self-Check ===");
             sb.AppendLine("OSVersion: " + Environment.OSVersion.VersionString);
             sb.AppendLine("Time: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
 
@@ -3605,6 +4183,9 @@ namespace ToDeskPrivacyScreen
                 c1.LockHotkeyModifiers = Native.MOD_CONTROL | Native.MOD_ALT;
                 c1.LockHotkeyKey = (uint)Keys.L;
                 c1.HideCursor = false;
+                c1.WheelFixEnabled = false;
+                c1.WheelFixPreset = WheelFilterPreset.Strong;
+                c1.WheelFixOnlyInjected = false;
                 c1.Save(tempCfg);
 
                 Config c2 = Config.Load(tempCfg);
@@ -3614,7 +4195,10 @@ namespace ToDeskPrivacyScreen
                     && c2.FormatUnlockHotkey() == "Scroll"
                     && c2.FormatLockHotkey() == "Control+Alt+L"
                     && c2.ImagePath == tempImg
-                    && !c2.HideCursor;
+                    && !c2.HideCursor
+                    && !c2.WheelFixEnabled
+                    && c2.WheelFixPreset == WheelFilterPreset.Strong
+                    && !c2.WheelFixOnlyInjected;
 
                 // 验证其他单键别名与空配置（禁用热键）读写往返
                 uint parsedMods;
@@ -3767,7 +4351,85 @@ namespace ToDeskPrivacyScreen
                 }
             }
 
-            // 7. 顶层 Z 序抢占压制验证（防 TopMost 悬浮提示条遮挡）
+            // 7. 远控鼠标滚轮低延迟防回跳状态机与独立高优先级钩子线程验证
+            try
+            {
+                bool blk;
+                // 7a. 均衡模式 (Standard, 新默认): 先建立 dirStreak>=3，再测试突发/双连毛刺全拦截 + 550ms停顿解锁 + 25ms快滚3格反向 + 物理旁路
+                WheelAntiBounceFilter stdFilter = new WheelAntiBounceFilter(WheelFilterProfile.FromPreset(WheelFilterPreset.Standard));
+                bool sStreak = stdFilter.ShouldPass(-120, 0x01u, 14600, true, out blk)
+                    && stdFilter.ShouldPass(-120, 0x01u, 14650, true, out blk)
+                    && stdFilter.ShouldPass(-120, 0x01u, 14725, true, out blk);
+                bool sBurstGlitch = !stdFilter.ShouldPass(120, 0x01u, 14728, true, out blk);
+                bool sDbl1 = !stdFilter.ShouldPass(120, 0x01u, 14925, true, out blk);
+                bool sDbl2 = !stdFilter.ShouldPass(120, 0x01u, 14975, true, out blk);
+                bool sResumeDown = stdFilter.ShouldPass(-120, 0x01u, 15251, true, out blk);
+                bool sIdleRev = stdFilter.ShouldPass(120, 0x01u, 15801, true, out blk); // 550ms > 520ms -> 1st notch pass
+
+                stdFilter.Reset();
+                stdFilter.ShouldPass(-120, 0x01u, 1000, true, out blk);
+                stdFilter.ShouldPass(-120, 0x01u, 1020, true, out blk);
+                stdFilter.ShouldPass(-120, 0x01u, 1040, true, out blk);
+                bool sR1 = !stdFilter.ShouldPass(120, 0x01u, 1120, true, out blk); // >70ms -> pending=1
+                bool sCluster = !stdFilter.ShouldPass(120, 0x01u, 1125, true, out blk); // 5ms<15ms cluster -> stays pending=1
+                bool sR2 = !stdFilter.ShouldPass(120, 0x01u, 1145, true, out blk); // 20ms>=15ms -> pending=2
+                bool sR3 = stdFilter.ShouldPass(120, 0x01u, 1170, true, out blk); // 25ms>=15ms -> pending=3 -> PASS
+                bool sPhys = stdFilter.ShouldPass(-120, 0x00u, 1180, true, out blk); // flags=0 bypass
+
+                bool stdOk = sStreak && sBurstGlitch && sDbl1 && sDbl2 && sResumeDown && sIdleRev
+                    && sR1 && sCluster && sR2 && sR3 && sPhys;
+
+                // 7b. 极速模式 (Mild/Fast, 2格反向)
+                WheelAntiBounceFilter fastFilter = new WheelAntiBounceFilter(WheelFilterProfile.FromPreset(WheelFilterPreset.Mild));
+                bool fastOk = fastFilter.ShouldPass(-120, 0x01u, 1000, true, out blk)
+                    && fastFilter.ShouldPass(-120, 0x01u, 1020, true, out blk)
+                    && fastFilter.ShouldPass(-120, 0x01u, 1040, true, out blk)
+                    && !fastFilter.ShouldPass(120, 0x01u, 1090, true, out blk) // <=85ms burst glitch
+                    && !fastFilter.ShouldPass(120, 0x01u, 1140, true, out blk) // >85ms pending=1
+                    && fastFilter.ShouldPass(120, 0x01u, 1160, true, out blk); // >=15ms pending=2 -> PASS
+
+                // 7c. 强力模式 (Strong)
+                WheelAntiBounceFilter strongFilter = new WheelAntiBounceFilter(WheelFilterProfile.FromPreset(WheelFilterPreset.Strong));
+                bool strongOk = strongFilter.ShouldPass(-120, 0x01u, 14600, true, out blk)
+                    && strongFilter.ShouldPass(-120, 0x01u, 14650, true, out blk)
+                    && strongFilter.ShouldPass(-120, 0x01u, 14725, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 14728, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 14925, true, out blk)
+                    && !strongFilter.ShouldPass(120, 0x01u, 14975, true, out blk)
+                    && strongFilter.ShouldPass(-120, 0x01u, 15251, true, out blk)
+                    && strongFilter.ShouldPass(120, 0x01u, 16011, true, out blk); // 760ms > 750ms
+
+                bool filterOk = stdOk && fastOk && strongOk;
+
+                bool hookStartOk = false;
+                bool hookStopOk = false;
+                using (WheelAntiBounceEngine eng = new WheelAntiBounceEngine())
+                {
+                    hookStartOk = eng.ApplySettings(true, WheelFilterPreset.Standard, true) && eng.IsHookActive;
+                    eng.StopHook();
+                    hookStopOk = !eng.IsHookActive;
+                }
+
+                sb.AppendLine(string.Format("WheelAntiBounce: FilterLogic={0}, HookStart={1}, HookStop={2}",
+                    filterOk, hookStartOk, hookStopOk));
+
+                if (!filterOk || !hookStartOk || !hookStopOk)
+                {
+                    sb.AppendLine("[FAIL] WheelAntiBounce filter or dedicated WH_MOUSE_LL hook thread verification failed.");
+                    allPassed = false;
+                }
+                else
+                {
+                    sb.AppendLine("[PASS] WheelAntiBounce low-latency filter and dedicated WH_MOUSE_LL hook thread verified.");
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("[FAIL] WheelAntiBounce exception: " + ex.Message);
+                allPassed = false;
+            }
+
+            // 8. 顶层 Z 序抢占压制验证（防 TopMost 悬浮提示条遮挡）
             OverlayForm ovProbe = null;
             Form rivalForm = null;
             IntPtr testHook = IntPtr.Zero;
@@ -3899,7 +4561,7 @@ namespace ToDeskPrivacyScreen
                         Application.SetCompatibleTextRenderingDefault(false);
                         using (ControlPanel preview = new ControlPanel(null))
                         {
-                            preview.UpdateState(true, Config.CreateDefault(), "ToDesk 窗口:TODESK_CLIENT", false);
+                            preview.UpdateState(true, Config.CreateDefault(), "ToDesk 窗口:TODESK_CLIENT", false, 12);
                             CaptureFormPreview(preview, pngPath);
                         }
                         return 0;
@@ -3923,10 +4585,10 @@ namespace ToDeskPrivacyScreen
             }
 
             bool createdNew;
-            Mutex mutex = new Mutex(true, "ToDeskPrivacyScreen_SingleInstance", out createdNew);
+            Mutex mutex = new Mutex(true, "ToDeskModPlus_SingleInstance", out createdNew);
             if (!createdNew)
             {
-                MessageBox.Show("ToDesk 隐私防窥屏已经在运行中，请查看系统托盘图标。", "ToDesk 隐私防窥屏",
+                MessageBox.Show("ToDesk MOD+ 已经在运行中，请查看系统托盘图标。", "ToDesk MOD+",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }

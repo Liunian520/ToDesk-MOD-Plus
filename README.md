@@ -1,9 +1,9 @@
 <div align="center">
 
-# ToDesk 隐私防窥屏 (`ToDeskPrivacyScreen`)
+# ToDesk MOD+
 
-**零第三方依赖的 Windows 单文件远控防窥屏工具**  
-本机物理屏幕黑屏 / 伪装图片 / 假锁屏 / 息屏，远控端完全透视操作
+**Windows 远控双核增强工具：智能隐私防窥屏 + 远控鼠标滚轮防回跳**  
+本机物理屏幕黑屏 / 伪装图片 / 假锁屏 / 息屏，远控端完全透视操作；独立线程过滤远控滚轮回跳毛刺，零干扰本机鼠标
 
 ![Windows 10 2004+ / 11](https://img.shields.io/badge/Windows-10%202004%2B%20%7C%2011-0078D4?logo=windows&logoColor=white)
 ![.NET Framework 4.x](https://img.shields.io/badge/.NET%20Framework-4.x%20(Zero%20Deps)-512BD4?logo=dotnet&logoColor=white)
@@ -14,65 +14,80 @@
 
 ---
 
-在办公室、宿舍或公共场合远程控制家里/工位电脑时，不想让屏幕前的人看到你在操作什么？  
-**ToDeskPrivacyScreen** 基于 Windows 原生 DWM 抓屏豁免接口（`WDA_EXCLUDEFROMCAPTURE`）打造：遮罩层只盖住本机物理显示器，**远控画面完全透明可见**，并且自带一个只有远控端能看到的控制面板，零订阅、零插件、一键编译即用。
+在办公室、宿舍或公共场合远程控制家里 / 工位电脑时，有两个最影响体验的痛点：一是怕屏幕前的人看到你的操作（而官方隐私屏需要订阅），二是平板 / 手机外接鼠标经远控滚屏时经常出现反向回跳。  
+**ToDesk MOD+** 将**智能隐私防窥屏**与**远控鼠标滚轮防回跳**整合进单个零第三方依赖的 C# 程序中，一键编译成约 **80 KB** 的绿色单文件 `.exe`，开箱即用。
 
 ## 界面预览
 
-| 远控端可见控制面板 | 图形化快捷键录制 |
+| 远控端可见控制面板（含防窥 + 滚轮防回跳） | 图形化快捷键录制 |
 | :---: | :---: |
 | ![远控端可见控制面板](assets/panel-preview.png) | ![图形化快捷键录制](assets/hotkey-dialog-preview.png) |
 
-> 控制面板刻意不开启抓屏排除：本机前面的人被遮罩挡住看不到它，远控端却能清晰操作。
+> 控制面板刻意不开启抓屏排除：本机前面的人被遮罩挡住看不到它，远控端却能清晰点击切换模式、调节滚轮防回跳强度与查看拦截计数。
 
-## 核心特性
+## 核心功能一：智能隐私防窥屏
 
 ### 远控自动识别
-- 默认开启 **`ToDeskAuto` 智能检测**：检测到 ToDesk 远控会话连接后约 **1 秒**自动开启防窥遮罩，断开约 **2 秒**后自动恢复。
-- 同时支持 **窗口关键字/类名**、**进程存在检测** 与 **仅手动开关** 模式，配置文件中已预置 `ToDesk.exe`、`SunloginClient.exe`、`RustDesk.exe`，可按需扩展到向日葵、RustDesk 等远控工具。
+- 默认开启 **`ToDeskAuto` 智能检测**：检测到 ToDesk 远控会话连接后约 **1 秒**自动开启本机遮罩，断开约 **2 秒**后自动恢复。
+- 同时支持 **窗口关键字 / 类名**、**进程存在检测** 与 **仅手动开关** 模式，预置 `ToDesk.exe`、`SunloginClient.exe`、`RustDesk.exe`，可按需扩展到向日葵、RustDesk 等远控工具。
 
 ### 四种遮罩效果
 | 模式 | 效果说明 |
 | --- | --- |
 | **纯黑屏**（`Black`） | 本地物理屏全黑，远控端完全透视正常操作 |
-| **伪装图片**（`Image`） | 任意 `PNG / JPG / BMP / GIF` 图片，内存加载**不锁磁盘原文件**，支持「填充裁剪 / 等比居中 / 拉伸铺满」 |
+| **伪装图片**（`Image`） | 支持任意 `PNG / JPG / BMP / GIF` 图片，内存加载**不锁磁盘原文件**，支持「填充裁剪 / 等比居中 / 拉伸铺满」 |
 | **假锁屏**（`LockScreen`） | 自动读取当前桌面壁纸加暗色蒙层，居中显示时间日期与自定义锁定提示文字 |
 | **息屏断电**（`MonitorOff`） | 通过系统电源指令关闭物理显示器背光，适合彻底灭屏或绕过特殊显卡驱动场景 |
 
-### 顺手的快捷键与防锁死设计
+### 顺手快捷键与四重防锁死
 - **一键单键解开黑屏**（默认 `F9`）：**仅在黑屏/防窥开启期间动态注册生效**，恢复显示后立即释放键位，平时打字、玩游戏完全零干扰。
 - **一键组合键再锁定黑屏**（默认 `Ctrl + Alt + L`）：幂等锁定，按下后立刻盖上遮罩（若已黑屏则保持锁定，不会误切回正常显示）。
 - **总开关热键**（默认 `Ctrl + Alt + B`）：随时在开启与恢复之间切换。
-- **四重防锁死兜底**：全局快捷键（含图形化录键与系统占用冲突检测）+ 远控端可见控制面板 + 系统托盘双击/右键菜单 + 任务管理器结束 `ToDeskPrivacyScreen.exe` 进程。
+- **四重防锁死兜底**：全局快捷键（图形化录键 + 系统占用冲突实时检测）+ 远控端可见控制面板 + 系统托盘双击/右键菜单 + 任务管理器结束 `ToDesk MOD+.exe` 进程。
 
 ### 防窥细节打磨
-- **隐藏本机物理鼠标**（默认开启）：防窥期间调用 Windows 原生 `MagShowSystemCursor` 隐藏本地光标，旁人看不到鼠标乱动，远控端指针照常显示。
-- **多屏混合 DPI 精准覆盖**：启用 `Per-Monitor Aware V2`，枚举每块物理显示器真实像素坐标，避免高分屏/副屏留白或偏移。
-- **三层 Z 序抢占压制**：结合 `WM_WINDOWPOSCHANGED`、`SetWinEventHook`（前台切换 / 窗口显示与重排监听）和 `120ms` 轻量兜底巡检，防止其他普通 `TopMost` 悬浮提示条压到黑屏上方。自动跳过系统高层窗口（`Band > myBand`）与兄弟遮罩，不闪烁、不争抢焦点。
+- **隐藏本机物理鼠标**（默认开启）：防窥期间通过 Windows 原生 `MagShowSystemCursor` 隐藏本地物理屏幕上的光标，旁人看不到鼠标乱动，远控端指针照常显示。
+- **多屏混合 DPI 精准覆盖**：启用 `Per-Monitor Aware V2`，按每块物理显示器的真实像素坐标铺满遮罩，避免高分屏 / 副屏留白或偏移。
+- **三层 Z 序抢占压制**：结合 `WM_WINDOWPOSCHANGED`、`SetWinEventHook`（监听前台切换与窗口显示/重排）及 `120ms` 轻量兜底巡检，防止其他普通 `TopMost` 悬浮提示条压到黑屏上方；自动跳过系统高层窗口（`Band > myBand`）与多屏兄弟遮罩，不闪烁、不争抢焦点。
 
-### 单文件零依赖
-- 全部源码仅一个 [ToDeskPrivacyScreen.cs](ToDeskPrivacyScreen.cs)，直接调用 Windows 自带 .NET Framework 4.x `csc.exe` 编译成约 **70 KB** 的绿色单文件 `.exe`，无需安装额外运行时或第三方库。
+## 核心功能二：远控鼠标滚轮防回跳（默认开启）
+
+### 解决痛点
+使用 iPad / 平板 / 手机外接鼠标经 ToDesk 远控 Windows 时，滚轮信号经常混入瞬时反向 `+120` 毛刺，导致向下翻页突然往回弹。本模块在底层直接识别并过滤这些抖动脉冲，同时保持正常的反向滚动响应。
+
+### 架构亮点
+- **独立高优先级钩子线程**：`WH_MOUSE_LL` 低级鼠标钩子运行在独立的 `AboveNormal` 专用消息线程，与防窥窗口 / 进程轮询彻底隔离，避免周期扫描引发指针顿挫或滚轮延迟。
+- **零干扰本机物理鼠标**：默认开启「仅过滤远控注入滚轮」（仅处理携带 `LLMHF_INJECTED` 标志的注入事件），本机物理鼠标与触控板 100% 原样直通。
+- **实时计数与一键控制**：面板和托盘右键菜单均支持开关防回跳、切换滤波档位、查看与重置已拦截次数。
+
+### 三档强度对比
+
+| 档位 | 配置值（`WheelFixPreset`） | 反向确认 | 停顿解锁 / 短试探 | 突发屏蔽 | 反向簇合并 | 适用场景 |
+| --- | --- | :---: | :---: | :---: | :---: | --- |
+| **均衡**（默认） | `Standard` | 3 格 | 520 ms / 180 ms | 70 ms | 15 ms | 日常远控通用，防抖与跟手平衡 |
+| **极速** | `Fast`（兼容 `Mild`） | 2 格 | 550 ms / 180 ms | 85 ms | 15 ms | 需要频繁、超快切换上下方向 |
+| **强力** | `Strong` | 3 格 | 750 ms / 220 ms | 120 ms | 30 ms | 重度滚轮抖动 / 高延迟远控链路 |
 
 ## 快速开始
 
 ### 环境要求
-- Windows 10 **2004 (Build 19041)+** 或 Windows 11（支持 `WDA_EXCLUDEFROMCAPTURE` 的系统版本）
-- 系统内置 .NET Framework 4.x（Windows 10/11 默认已自带）
+- Windows 10 **2004 (Build 19041)+** 或 Windows 11（支持 `WDA_EXCLUDEFROMCAPTURE`）
+- 系统内置 .NET Framework 4.x（Windows 10/11 默认已自带，无需额外安装依赖）
 
 ### 编译与运行
 
-1. **先关闭 ToDesk 官方隐私屏**，避免官方黑屏与本工具遮罩叠加冲突。如需防止旁人误碰实体键鼠，可仅开启 ToDesk 自带的**「禁用被控端键鼠」**。
-2. 克隆或下载仓库后，在项目目录运行编译脚本：
+1. **先关闭 ToDesk 官方隐私屏**，避免官方黑屏与本工具遮罩叠加冲突；如需防旁人误碰实体键鼠，可仅开启 ToDesk 自带的**「禁用被控端键鼠」**。
+2. 克隆或下载仓库后，在项目目录运行一键编译脚本：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-3. 双击生成的 `ToDeskPrivacyScreen.exe` 启动：
-   - 程序常驻系统托盘，并在主屏右上角显示远控端可见的控制面板。
-   - 首次运行会自动生成 `ToDeskPrivacyScreen.config`（也可以从 `ToDeskPrivacyScreen.config.example` 复制改名后预先调整）。
+3. 双击生成的 `ToDesk MOD+.exe` 启动：
+   - 启动后常驻系统托盘，并在主屏右上角显示远控端可见的控制面板。
+   - 首次运行会自动生成 `ToDesk MOD+.config`（也可先将 `ToDesk MOD+.config.example` 复制改名为 `ToDesk MOD+.config` 后编辑）。
 
-## 快捷键与常用配置
+## 快捷键与完整配置项
 
 ### 默认快捷键
 
@@ -84,7 +99,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 > 点击面板或右键托盘菜单中的 **「设置快捷键…」** 即可直接按下键盘录键（兼容中文输入法环境），支持留空禁用、恢复默认及系统占用冲突实时检测。
 
-### 常用配置项（见 [ToDeskPrivacyScreen.config.example](ToDeskPrivacyScreen.config.example)）
+### 常用配置项（见 [ToDesk MOD+.config.example](ToDesk%20MOD+.config.example)）
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -96,43 +111,47 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 | `DetectDelayMs` / `RestoreDelayMs` | `1000` / `2000` | 远控连接后延迟开启 / 断开后延迟恢复（毫秒） |
 | `HideCursor` | `1` | 防窥开启时隐藏本机物理鼠标（`1` / `0`） |
 | `ShowPanelOnStart` | `1` | 启动时显示远控端控制面板（`1` / `0`） |
-| `AutoStart` | `0` | 开机自启（`1` / `0`，写入 `HKCU\...\Run`） |
+| `AutoStart` | `0` | 开机自启（`1` / `0`，写入 `HKCU\...\Run` 下的 `ToDesk MOD+`） |
+| `WheelFixEnabled` | `1` | 开启远控鼠标滚轮防回跳（`1` / `0`） |
+| `WheelFixPreset` | `Standard` | 滚轮防回跳强度：`Standard` / `Fast` / `Strong` |
+| `WheelFixOnlyInjected` | `1` | `1` = 仅过滤远控注入滚轮（不影响本机鼠标）；`0` = 过滤全部滚轮 |
 
 ### 目录结构
 
 ```text
-ToDeskPrivacyScreen/
-├── ToDeskPrivacyScreen.cs              # 完整单文件 C# 源码（零第三方依赖）
-├── ToDeskPrivacyScreen.config.example  # 默认配置模板（首次运行自动生成 .config）
-├── build.ps1                           # 一键编译脚本（输出 ToDeskPrivacyScreen.exe）
-├── selfcheck.ps1                       # 7 项实机自动化自检脚本
-├── assets/                             # README 界面预览图
-└── LICENSE                             # MIT 开源协议
+ToDesk-MOD-Plus/
+├── ToDesk MOD+.cs               # 完整单文件 C# 源码（零第三方依赖）
+├── ToDesk MOD+.config.example   # 默认配置模板（首次运行自动生成 .config）
+├── build.ps1                    # 一键编译脚本（输出 ToDesk MOD+.exe）
+├── selfcheck.ps1                # 8 项实机自动化自检脚本
+├── assets/                      # README 界面预览图
+└── LICENSE                      # MIT 开源协议
 ```
 
-## 实机自检 (`selfcheck.ps1`)
+## 8 项实机自检 (`selfcheck.ps1`)
 
-编译后可运行自检脚本验证核心能力是否在本机正常生效：
+编译后可运行自检脚本验证各项核心能力：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\selfcheck.ps1
 ```
 
-自检涵盖 **7 项实机测试**：
+自检覆盖以下 **8 项实机测试**：
 1. 物理显示器枚举（Per-Monitor V2 像素边界）
 2. `WDA_EXCLUDEFROMCAPTURE` 抓屏豁免 DWM 实测
 3. `ToDeskAuto` 会话检测逻辑执行校验
-4. 配置项读写往返（含空值禁用热键）与非锁盘图片加载
+4. 配置项读写往返（含热键禁用与滚轮参数）与非锁盘图片加载
 5. `MagShowSystemCursor` 本机鼠标隐藏与恢复
 6. 单键解锁与组合键锁定 `RegisterHotKey` 注册探测
-7. `ZOrderGuard` 顶层 Z 序抢占压制与 `SetWinEventHook` 验证
+7. `WheelAntiBounce` 三档滤波逻辑与独立 `WH_MOUSE_LL` 钩子线程启停
+8. `ZOrderGuard` 顶层 Z 序抢占压制与 `SetWinEventHook` 验证
 
 ## 常见问题（FAQ）
 
 <details>
 <summary><b>Q1：纯黑屏时笔记本屏幕还有轻微发灰的背光亮？</b></summary>
 
-这是 IPS / LCD 屏幕的正常物理特性（显示纯黑像素时背光灯仍会微弱发光）。如果希望连背光也彻底熄灭，可在控制面板或托盘菜单切换为 **「息屏断电」** 模式（部分显卡驱动或防休眠工具可能会重新唤醒显示器，按实际环境选择即可）。
+这是 IPS / LCD 屏幕的正常物理特性（显示纯黑像素时背光灯仍会微弱发光）。如果希望连背光也彻底熄灭，可在控制面板或托盘菜单切换为 **「息屏断电」** 模式（部分显卡驱动或防休眠软件可能会重新唤醒显示器，按实际环境选择即可）。
 </details>
 
 <details>
@@ -142,19 +161,25 @@ powershell -ExecutionPolicy Bypass -File .\selfcheck.ps1
 </details>
 
 <details>
-<summary><b>Q3：手动按快捷键开关后，怎么切回自动检测？</b></summary>
+<summary><b>Q3：滚轮防回跳会影响我在本机直接用鼠标滚轮吗？</b></summary>
+
+不会。默认开启了 `WheelFixOnlyInjected=1`，只拦截带 `LLMHF_INJECTED` 标记的软件/远控注入滚轮事件，本机物理鼠标和触控板事件直接原样放行。
+</details>
+
+<details>
+<summary><b>Q4：手动按快捷键开关后，怎么切回自动检测？</b></summary>
 
 手动开关后会进入「手动接管中」状态，防止下一秒又被自动检测改回去。点击面板上的 **「恢复自动」** 或托盘右键 **「恢复自动接管」** 即可立刻恢复；此外，当远控会话状态发生真实变化（例如断开后下次重新连接）时也会自动退出手动接管。
 </details>
 
 <details>
-<summary><b>Q4：如何彻底卸载？</b></summary>
+<summary><b>Q5：如何彻底卸载？</b></summary>
 
 1. 右键系统托盘图标 → 若勾选过「开机自启」，先取消勾选 → 点击「退出」。
-2. 直接删除程序所在文件夹即可（本工具不写入其他安装目录，自启项仅位于 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `ToDeskPrivacyScreen`）。
+2. 直接删除程序所在文件夹即可（本工具不写入其他安装目录，自启项仅位于 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `ToDesk MOD+`）。
 </details>
 
 ## 致谢与开源协议
 
-- 思路融合自 [Yunchuan898/remote-desktop-blackscreen](https://github.com/Yunchuan898/remote-desktop-blackscreen)（远控自动检测 + 远控端可见控制面板）与 [HMawa/privacy-screen](https://github.com/HMawa/privacy-screen)（纯黑屏 / 自定义伪装图片 / 假锁屏切换），并针对 Windows 11 混合 DPI、ToDesk 窗口特征、单/组合快捷键、隐藏物理光标与 Z 序防压盖做了深度适配与重写。
+- 防窥屏思路参考并融合自 [Yunchuan898/remote-desktop-blackscreen](https://github.com/Yunchuan898/remote-desktop-blackscreen)（远控自动检测 + 远控端可见控制面板）与 [HMawa/privacy-screen](https://github.com/HMawa/privacy-screen)（纯黑屏 / 自定义伪装图片 / 假锁屏切换），并在此基础上重构整合了单/组合热键、隐藏物理光标、Z 序防压盖以及独立线程远控滚轮防回跳滤波引擎。
 - 本项目基于 [MIT License](LICENSE) 开源。
