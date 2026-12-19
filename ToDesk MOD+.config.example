@@ -51,7 +51,7 @@ LockHotkey=Control+Alt+L
 
 # 远控鼠标滚轮防回跳（默认开启）：1 / 0
 WheelFixEnabled=1
-# 滚轮防回跳强度：Standard(均衡,推荐) / Fast(极速,2格反滚) / Strong(强力)
+# 滚轮防回跳强度：Auto(自适应P90) / Standard(均衡,推荐) / Fast(极速,2格反滚) / Strong(强力)
 WheelFixPreset=Standard
 # 滚轮过滤范围：1=仅远控注入滚轮(推荐,不影响本机鼠标) / 0=全部滚轮
 WheelFixOnlyInjected=1

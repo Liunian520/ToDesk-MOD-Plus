@@ -1,6 +1,7 @@
 ToDesk MOD+.exe
 ToDesk MOD+.log
 ToDesk MOD+.config
+wheel_trace_*.txt
 *.pdb
 *.tmp
 *.bak

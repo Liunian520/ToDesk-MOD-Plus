@@ -18,6 +18,7 @@ namespace ToDeskModPlus
     {
         public const int WH_MOUSE_LL = 14;
         public const int WM_MOUSEWHEEL = 0x020A;
+        public const int WM_MOUSEHWHEEL = 0x020E;
         public const int WM_QUIT = 0x0012;
         public const uint PM_NOREMOVE = 0x0000;
         public const int WM_HOTKEY = 0x0312;
@@ -373,7 +374,8 @@ namespace ToDeskModPlus
     {
         Mild = 0,
         Standard = 1,
-        Strong = 2
+        Strong = 2,
+        Auto = 3
     }
 
     internal sealed class WheelFilterProfile
@@ -387,6 +389,7 @@ namespace ToDeskModPlus
         public readonly long IdleResetMs;
         public readonly long TentativeIdleMs;
         public readonly long VoteWindowMs;
+        public readonly bool Adaptive;
 
         public WheelFilterProfile(
             WheelFilterPreset preset,
@@ -397,7 +400,8 @@ namespace ToDeskModPlus
             int reverseConfirmCount,
             long idleResetMs,
             long tentativeIdleMs,
-            long voteWindowMs)
+            long voteWindowMs,
+            bool adaptive)
         {
             Preset = preset;
             Key = key;
@@ -408,19 +412,22 @@ namespace ToDeskModPlus
             IdleResetMs = idleResetMs;
             TentativeIdleMs = tentativeIdleMs;
             VoteWindowMs = voteWindowMs;
+            Adaptive = adaptive;
         }
 
         public static WheelFilterProfile FromPreset(WheelFilterPreset preset)
         {
             switch (preset)
             {
+                case WheelFilterPreset.Auto:
+                    return new WheelFilterProfile(WheelFilterPreset.Auto, "Auto", "自适应", 70, 15, 3, 520, 340, 360, true);
                 case WheelFilterPreset.Mild:
-                    return new WheelFilterProfile(WheelFilterPreset.Mild, "Fast", "极速", 55, 15, 2, 450, 320, 300);
+                    return new WheelFilterProfile(WheelFilterPreset.Mild, "Fast", "极速", 55, 15, 2, 450, 320, 300, false);
                 case WheelFilterPreset.Strong:
-                    return new WheelFilterProfile(WheelFilterPreset.Strong, "Strong", "强力", 80, 20, 3, 650, 380, 420);
+                    return new WheelFilterProfile(WheelFilterPreset.Strong, "Strong", "强力", 80, 20, 3, 650, 380, 420, false);
                 case WheelFilterPreset.Standard:
                 default:
-                    return new WheelFilterProfile(WheelFilterPreset.Standard, "Standard", "均衡", 60, 15, 3, 520, 360, 360);
+                    return new WheelFilterProfile(WheelFilterPreset.Standard, "Standard", "均衡", 60, 15, 3, 520, 360, 360, false);
             }
         }
 
@@ -428,6 +435,11 @@ namespace ToDeskModPlus
         {
             if (string.IsNullOrEmpty(value)) return WheelFilterPreset.Standard;
             string v = value.Trim();
+            if (string.Equals(v, "Auto", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(v, "Adaptive", StringComparison.OrdinalIgnoreCase))
+            {
+                return WheelFilterPreset.Auto;
+            }
             if (string.Equals(v, "Mild", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(v, "Fast", StringComparison.OrdinalIgnoreCase))
             {
@@ -441,18 +453,40 @@ namespace ToDeskModPlus
         }
     }
 
+    internal struct WheelTraceEntry
+    {
+        public long Seq;
+        public long ElapsedMs;
+        public long DtMs;
+        public int Delta;
+        public uint Flags;
+        public byte Axis; // 0 = V (vertical), 1 = H (horizontal)
+        public byte Result; // 0 = PASS, 1 = BLOCK, 2 = BYPASS
+        public sbyte LockedDirAfter;
+        public int ActiveWindowMs;
+    }
+
     /// <summary>
     /// Stateful anti-bounce filter for remote-injected mouse wheel events.
-    /// Hook callback path: zero allocations, zero locks (fixed ring buffer).
+    /// Features: fixed 16-slot ring buffer, adaptive P90 learning (Auto mode),
+    /// Smart Momentum velocity awareness, zero allocations, zero locks.
     /// </summary>
     internal sealed class WheelAntiBounceFilter
     {
         private const int WindowCap = 16;
+        private const int BounceSampleCap = 24;
 
         private readonly long[] _evtTime = new long[WindowCap];
         private readonly sbyte[] _evtDir = new sbyte[WindowCap];
         private int _evtHead;
         private int _evtCount;
+
+        private readonly long[] _bounceSamples = new long[BounceSampleCap];
+        private readonly long[] _bounceScratch = new long[BounceSampleCap];
+        private int _bounceSampleHead;
+        private int _bounceSampleCount;
+        private long _adaptiveBurstMs;
+        private long _pendingBounceDtMs;
 
         private WheelFilterProfile _profile;
         private int _lockedDir;
@@ -461,10 +495,27 @@ namespace ToDeskModPlus
         private long _lastCountedOppMs;
         private int _sameDuringOppCount;
         private int _dirStreak;
+        private long _emaIntervalMs;
 
         public WheelAntiBounceFilter(WheelFilterProfile profile)
         {
             _profile = profile ?? WheelFilterProfile.FromPreset(WheelFilterPreset.Standard);
+            _adaptiveBurstMs = _profile.InBurstGlitchMs;
+        }
+
+        public long AdaptiveWindowMs
+        {
+            get { return _profile.Adaptive ? _adaptiveBurstMs : _profile.InBurstGlitchMs; }
+        }
+
+        public int AdaptiveSampleCount
+        {
+            get { return _bounceSampleCount; }
+        }
+
+        public int LockedDir
+        {
+            get { return _lockedDir; }
         }
 
         public void SetProfile(WheelFilterProfile profile)
@@ -475,6 +526,14 @@ namespace ToDeskModPlus
 
         public void Reset()
         {
+            ResetRuntime();
+            _bounceSampleHead = 0;
+            _bounceSampleCount = 0;
+            _adaptiveBurstMs = _profile.InBurstGlitchMs;
+        }
+
+        private void ResetRuntime()
+        {
             _evtHead = 0;
             _evtCount = 0;
             _lockedDir = 0;
@@ -483,6 +542,8 @@ namespace ToDeskModPlus
             _lastCountedOppMs = 0;
             _sameDuringOppCount = 0;
             _dirStreak = 0;
+            _emaIntervalMs = 0;
+            _pendingBounceDtMs = 0;
         }
 
         private void RecordImpulse(long nowMs, int dir)
@@ -508,6 +569,35 @@ namespace ToDeskModPlus
             }
         }
 
+        private void RecordBounceSample(long dtMs)
+        {
+            if (dtMs < 1 || dtMs > 300) return;
+            _bounceSamples[_bounceSampleHead] = dtMs;
+            _bounceSampleHead++;
+            if (_bounceSampleHead >= BounceSampleCap) _bounceSampleHead = 0;
+            if (_bounceSampleCount < BounceSampleCap) _bounceSampleCount++;
+
+            for (int i = 0; i < _bounceSampleCount; i++)
+            {
+                long v = _bounceSamples[i];
+                int j = i - 1;
+                while (j >= 0 && _bounceScratch[j] > v)
+                {
+                    _bounceScratch[j + 1] = _bounceScratch[j];
+                    j--;
+                }
+                _bounceScratch[j + 1] = v;
+            }
+
+            int p90Idx = (int)(((_bounceSampleCount - 1) * 9 + 5) / 10);
+            if (p90Idx < 0) p90Idx = 0;
+            if (p90Idx >= _bounceSampleCount) p90Idx = _bounceSampleCount - 1;
+            long learned = _bounceScratch[p90Idx] + 25;
+            if (learned < 50) learned = 50;
+            if (learned > 280) learned = 280;
+            _adaptiveBurstMs = learned;
+        }
+
         public bool ShouldPass(int delta, uint flags, long nowMs, bool onlyInjected, out bool blocked)
         {
             blocked = false;
@@ -522,11 +612,13 @@ namespace ToDeskModPlus
 
             WheelFilterProfile p = _profile;
             int dir = delta > 0 ? 1 : -1;
-            long curIdle = (_dirStreak >= 2) ? p.IdleResetMs : p.TentativeIdleMs;
+            long activeBurstMs = p.Adaptive ? _adaptiveBurstMs : p.InBurstGlitchMs;
+            long activeIdleMs = p.Adaptive ? Math.Max(p.IdleResetMs, _adaptiveBurstMs + 240) : p.IdleResetMs;
+            long curIdle = (_dirStreak >= 2) ? activeIdleMs : p.TentativeIdleMs;
 
             if (_lockedDir == 0 || (nowMs - _lastAcceptedMs) > curIdle)
             {
-                Reset();
+                ResetRuntime();
                 _lockedDir = dir;
                 _lastAcceptedMs = nowMs;
                 _dirStreak = 1;
@@ -545,6 +637,21 @@ namespace ToDeskModPlus
                     return false;
                 }
 
+                // Confirmed bounce: blocked opposite tick followed by accepted same-direction continuation
+                if (_pendingBounceDtMs > 0)
+                {
+                    if (p.Adaptive)
+                    {
+                        RecordBounceSample(_pendingBounceDtMs);
+                    }
+                    _pendingBounceDtMs = 0;
+                }
+
+                long dt = nowMs - _lastAcceptedMs;
+                if (dt < 0) dt = 0;
+                if (dt > 400) dt = 400;
+                _emaIntervalMs = (_emaIntervalMs == 0) ? dt : ((_emaIntervalMs * 3 + dt) >> 2);
+
                 _lastAcceptedMs = nowMs;
                 _pendingOppCount = 0;
                 _sameDuringOppCount = 0;
@@ -557,9 +664,15 @@ namespace ToDeskModPlus
             int sameVotes;
             CountRecentVotes(nowMs, p.VoteWindowMs, dir, out oppVotes, out sameVotes);
 
+            long sinceAccepted = nowMs - _lastAcceptedMs;
+            if (sinceAccepted >= 1 && sinceAccepted <= 300)
+            {
+                _pendingBounceDtMs = sinceAccepted;
+            }
+
             // Burst glitch filter (tight <=20ms on notch #1 to stop hardware bounce without delaying genuine reversals)
-            long burstGuardMs = (_dirStreak >= 2) ? p.InBurstGlitchMs : Math.Min(p.InBurstGlitchMs, 20);
-            if (oppVotes == 0 && (nowMs - _lastAcceptedMs) <= burstGuardMs)
+            long burstGuardMs = (_dirStreak >= 2) ? activeBurstMs : Math.Min(activeBurstMs, 20);
+            if (oppVotes == 0 && sinceAccepted <= burstGuardMs)
             {
                 blocked = true;
                 return false;
@@ -585,11 +698,21 @@ namespace ToDeskModPlus
             RecordImpulse(nowMs, dir);
             oppVotes++;
 
-            int need = (_dirStreak >= 2) ? p.ReverseConfirmCount : Math.Min(2, p.ReverseConfirmCount);
+            // Smart Momentum: relax confirmation from 3 -> 2 when scrolling slowly for precision positioning
+            int need;
+            if (_dirStreak < 2 || _emaIntervalMs >= 160)
+            {
+                need = Math.Min(2, p.ReverseConfirmCount);
+            }
+            else
+            {
+                need = p.ReverseConfirmCount;
+            }
+
             if (_pendingOppCount >= need || (oppVotes >= p.ReverseConfirmCount && oppVotes >= sameVotes + 2))
             {
                 // Clear pre-flip vote history so old-direction ticks can't bounce the new lock back
-                Reset();
+                ResetRuntime();
                 _lockedDir = dir;
                 _lastAcceptedMs = nowMs;
                 _dirStreak = 1;
@@ -604,7 +727,16 @@ namespace ToDeskModPlus
 
     internal sealed class WheelAntiBounceEngine : IDisposable
     {
-        private readonly WheelAntiBounceFilter _filter;
+        private const int TraceCap = 256;
+
+        private readonly WheelAntiBounceFilter _vFilter;
+        private readonly WheelAntiBounceFilter _hFilter;
+        private readonly WheelTraceEntry[] _trace = new WheelTraceEntry[TraceCap];
+        private long _traceSeq;
+        private int _traceWriteCount;
+        private long _lastTraceVMs;
+        private long _lastTraceHMs;
+
         private readonly Stopwatch _clock;
         private readonly object _lifecycleLock = new object();
 
@@ -624,7 +756,8 @@ namespace ToDeskModPlus
 
         public WheelAntiBounceEngine()
         {
-            _filter = new WheelAntiBounceFilter(_activeProfile);
+            _vFilter = new WheelAntiBounceFilter(_activeProfile);
+            _hFilter = new WheelAntiBounceFilter(_activeProfile);
             _clock = Stopwatch.StartNew();
         }
 
@@ -641,6 +774,16 @@ namespace ToDeskModPlus
         public long BlockedCount
         {
             get { return Interlocked.Read(ref _blockedCount); }
+        }
+
+        public long VerticalAdaptiveWindowMs
+        {
+            get { return _vFilter.AdaptiveWindowMs; }
+        }
+
+        public int VerticalAdaptiveSamples
+        {
+            get { return _vFilter.AdaptiveSampleCount; }
         }
 
         public bool StartHook()
@@ -754,31 +897,138 @@ namespace ToDeskModPlus
             Interlocked.Exchange(ref _blockedCount, 0);
         }
 
+        private void RecordTrace(byte axis, int delta, uint flags, long nowMs, byte result, WheelFilterProfile p, WheelAntiBounceFilter flt)
+        {
+            long prevMs = (axis == 0) ? _lastTraceVMs : _lastTraceHMs;
+            long dt = (prevMs == 0) ? 0 : (nowMs - prevMs);
+            if (axis == 0) _lastTraceVMs = nowMs;
+            else _lastTraceHMs = nowMs;
+
+            long seq = Interlocked.Increment(ref _traceSeq);
+            int idx = (int)((seq - 1) % TraceCap);
+            WheelTraceEntry entry;
+            entry.Seq = seq;
+            entry.ElapsedMs = nowMs;
+            entry.DtMs = dt;
+            entry.Delta = delta;
+            entry.Flags = flags;
+            entry.Axis = axis;
+            entry.Result = result;
+            entry.LockedDirAfter = (sbyte)flt.LockedDir;
+            entry.ActiveWindowMs = (int)flt.AdaptiveWindowMs;
+            _trace[idx] = entry;
+            Thread.MemoryBarrier();
+            Interlocked.Increment(ref _traceWriteCount);
+        }
+
+        internal bool ProcessWheelEvent(int msg, int delta, uint flags, long nowMs, out bool blocked)
+        {
+            blocked = false;
+            if (Interlocked.Exchange(ref _resetFlag, 0) != 0)
+            {
+                WheelFilterProfile prof = _activeProfile;
+                _vFilter.SetProfile(prof);
+                _hFilter.SetProfile(prof);
+                _lastTraceVMs = 0;
+                _lastTraceHMs = 0;
+            }
+
+            if ((flags & 0x03u) != 0u)
+            {
+                Interlocked.Increment(ref _totalInjected);
+            }
+
+            byte axis = (msg == Native.WM_MOUSEHWHEEL) ? (byte)1 : (byte)0;
+            WheelAntiBounceFilter flt = (axis == 0) ? _vFilter : _hFilter;
+            WheelFilterProfile activeProf = _activeProfile;
+
+            if (delta == 0)
+            {
+                return true;
+            }
+
+            if (!_enabled || (_onlyInjected && (flags & 0x03u) == 0u))
+            {
+                RecordTrace(axis, delta, flags, nowMs, 2, activeProf, flt);
+                return true;
+            }
+
+            bool pass = flt.ShouldPass(delta, flags, nowMs, _onlyInjected, out blocked);
+            if (!pass && blocked)
+            {
+                Interlocked.Increment(ref _blockedCount);
+                RecordTrace(axis, delta, flags, nowMs, 1, activeProf, flt);
+                return false;
+            }
+
+            RecordTrace(axis, delta, flags, nowMs, 0, activeProf, flt);
+            return true;
+        }
+
+        public string ExportTraceReport(string presetLabel)
+        {
+            int writeCount = Interlocked.CompareExchange(ref _traceWriteCount, 0, 0);
+            int count = writeCount > TraceCap ? TraceCap : writeCount;
+            if (count < 0) count = 0;
+
+            List<WheelTraceEntry> items = new List<WheelTraceEntry>(count);
+            for (int i = 0; i < TraceCap; i++)
+            {
+                WheelTraceEntry e = _trace[i];
+                if (e.Seq > 0)
+                {
+                    items.Add(e);
+                }
+            }
+            items.Sort(delegate(WheelTraceEntry a, WheelTraceEntry b)
+            {
+                return a.Seq.CompareTo(b.Seq);
+            });
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== ToDesk MOD+ 滚轮轨迹诊断报告 ===");
+            sb.AppendLine("导出时间: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine(string.Format("当前档位: {0} | 仅过滤远控注入: {1} | 启用防回跳: {2}",
+                presetLabel, _onlyInjected, _enabled));
+            sb.AppendLine(string.Format("累计统计: 远控滚轮总计={0}, 已拦截={1}",
+                TotalInjected, BlockedCount));
+            sb.AppendLine(string.Format("垂直通道(V): Window={0}ms, Samples={1} | 水平通道(H): Window={2}ms, Samples={3}",
+                _vFilter.AdaptiveWindowMs, _vFilter.AdaptiveSampleCount,
+                _hFilter.AdaptiveWindowMs, _hFilter.AdaptiveSampleCount));
+            sb.AppendLine("字段: #序号  +时刻ms  间隔ms  轴(V/H)  delta  flags  结果  锁方向  窗ms");
+            sb.AppendLine("-----------------------------------------------------------------------");
+            if (items.Count == 0)
+            {
+                sb.AppendLine("(暂无滚轮事件记录)");
+            }
+            else
+            {
+                foreach (WheelTraceEntry e in items)
+                {
+                    string axisStr = (e.Axis == 0) ? "V" : "H";
+                    string resStr = (e.Result == 1) ? "BLOCK" : (e.Result == 2 ? "BYPASS" : "PASS");
+                    sb.AppendLine(string.Format("#{0,-5} +{1,-9} dt={2,-5} {3}  delta={4,-5} flags=0x{5:X2}  {6,-6} lock={7,2}  win={8}ms",
+                        e.Seq, e.ElapsedMs, e.DtMs, axisStr, e.Delta, e.Flags, resStr, e.LockedDirAfter, e.ActiveWindowMs));
+                }
+            }
+            return sb.ToString();
+        }
+
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && wParam.ToInt32() == Native.WM_MOUSEWHEEL)
+            if (nCode >= 0)
             {
-                if (Interlocked.Exchange(ref _resetFlag, 0) != 0)
+                int msg = wParam.ToInt32();
+                if (msg == Native.WM_MOUSEWHEEL || msg == Native.WM_MOUSEHWHEEL)
                 {
-                    _filter.SetProfile(_activeProfile);
-                }
+                    int mouseData = Marshal.ReadInt32(lParam, 8);
+                    uint flags = unchecked((uint)Marshal.ReadInt32(lParam, 12));
+                    int delta = unchecked((short)((uint)mouseData >> 16));
 
-                int mouseData = Marshal.ReadInt32(lParam, 8);
-                uint flags = unchecked((uint)Marshal.ReadInt32(lParam, 12));
-                int delta = unchecked((short)((uint)mouseData >> 16));
-
-                if ((flags & 0x03u) != 0u)
-                {
-                    Interlocked.Increment(ref _totalInjected);
-                }
-
-                if (_enabled && delta != 0)
-                {
                     bool blocked;
-                    bool pass = _filter.ShouldPass(delta, flags, _clock.ElapsedMilliseconds, _onlyInjected, out blocked);
+                    bool pass = ProcessWheelEvent(msg, delta, flags, _clock.ElapsedMilliseconds, out blocked);
                     if (!pass && blocked)
                     {
-                        Interlocked.Increment(ref _blockedCount);
                         return (IntPtr)1;
                     }
                 }
@@ -1350,7 +1600,7 @@ namespace ToDeskModPlus
             sb.AppendLine();
             sb.AppendLine("# 远控鼠标滚轮防回跳（默认开启）：1 / 0");
             sb.AppendLine("WheelFixEnabled=" + (WheelFixEnabled ? "1" : "0"));
-            sb.AppendLine("# 滚轮防回跳强度：Standard(均衡,推荐) / Fast(极速,2格反滚) / Strong(强力)");
+            sb.AppendLine("# 滚轮防回跳强度：Auto(自适应P90) / Standard(均衡,推荐) / Fast(极速,2格反滚) / Strong(强力)");
             sb.AppendLine("WheelFixPreset=" + WheelFilterProfile.FromPreset(WheelFixPreset).Key);
             sb.AppendLine("# 滚轮过滤范围：1=仅远控注入滚轮(推荐,不影响本机鼠标) / 0=全部滚轮");
             sb.AppendLine("WheelFixOnlyInjected=" + (WheelFixOnlyInjected ? "1" : "0"));
@@ -2812,13 +3062,14 @@ namespace ToDeskModPlus
             wheelPresetCombo.Size = new Size(S(116), S(26));
             wheelPresetCombo.Font = new Font("Microsoft YaHei UI", 8.5f);
             wheelPresetCombo.DropDownStyle = ComboBoxStyle.DropDownList;
-            wheelPresetCombo.Items.AddRange(new object[] { "均衡(推荐)", "极速(2格反滚)", "强力" });
+            wheelPresetCombo.Items.AddRange(new object[] { "自适应(Auto)", "均衡(推荐)", "极速(2格)", "强力" });
             wheelPresetCombo.SelectedIndexChanged += delegate
             {
                 if (suppressEvents || this.owner == null) return;
-                WheelFilterPreset preset = WheelFilterPreset.Standard;
-                if (wheelPresetCombo.SelectedIndex == 1) preset = WheelFilterPreset.Mild;
-                else if (wheelPresetCombo.SelectedIndex == 2) preset = WheelFilterPreset.Strong;
+                WheelFilterPreset preset = WheelFilterPreset.Auto;
+                if (wheelPresetCombo.SelectedIndex == 1) preset = WheelFilterPreset.Standard;
+                else if (wheelPresetCombo.SelectedIndex == 2) preset = WheelFilterPreset.Mild;
+                else if (wheelPresetCombo.SelectedIndex == 3) preset = WheelFilterPreset.Strong;
                 this.owner.SetWheelFixPreset(preset);
             };
 
@@ -2933,8 +3184,9 @@ namespace ToDeskModPlus
             chkHideCursor.Checked = cfg.HideCursor;
             chkWheelFix.Checked = cfg.WheelFixEnabled;
             chkWheelFix.Text = string.Format("远控滚轮防回跳（已拦 {0}）", wheelBlockedCount);
-            wheelPresetCombo.SelectedIndex = cfg.WheelFixPreset == WheelFilterPreset.Mild ? 1
-                : cfg.WheelFixPreset == WheelFilterPreset.Strong ? 2 : 0;
+            wheelPresetCombo.SelectedIndex = cfg.WheelFixPreset == WheelFilterPreset.Auto ? 0
+                : cfg.WheelFixPreset == WheelFilterPreset.Standard ? 1
+                : cfg.WheelFixPreset == WheelFilterPreset.Mild ? 2 : 3;
             wheelPresetCombo.Enabled = cfg.WheelFixEnabled;
             suppressEvents = false;
 
@@ -3053,6 +3305,7 @@ namespace ToDeskModPlus
         private ToolStripMenuItem hideCursorItem;
 
         private ToolStripMenuItem wheelFixEnabledItem;
+        private ToolStripMenuItem wheelAutoItem;
         private ToolStripMenuItem wheelStrongItem;
         private ToolStripMenuItem wheelStandardItem;
         private ToolStripMenuItem wheelMildItem;
@@ -3254,9 +3507,11 @@ namespace ToDeskModPlus
             wheelFixEnabledItem = new ToolStripMenuItem("启用远控滚轮防回跳");
             wheelFixEnabledItem.Click += delegate { SetWheelFixEnabled(!config.WheelFixEnabled); };
 
-            wheelStandardItem = new ToolStripMenuItem("均衡（推荐 · 520ms 解锁 · 100% 防回跳）");
-            wheelMildItem = new ToolStripMenuItem("极速（2 格反滚 · 550ms 解锁 · 超快切换）");
-            wheelStrongItem = new ToolStripMenuItem("强力（750ms 解锁 · 针对重度抖动）");
+            wheelAutoItem = new ToolStripMenuItem("自适应（Auto · P90 动态学习）");
+            wheelStandardItem = new ToolStripMenuItem("均衡（推荐 · 520ms 解锁 · 60ms 防抖）");
+            wheelMildItem = new ToolStripMenuItem("极速（2 格反滚 · 450ms 解锁 · 55ms 防抖）");
+            wheelStrongItem = new ToolStripMenuItem("强力（650ms 解锁 · 80ms 防抖）");
+            wheelAutoItem.Click += delegate { SetWheelFixPreset(WheelFilterPreset.Auto); };
             wheelStandardItem.Click += delegate { SetWheelFixPreset(WheelFilterPreset.Standard); };
             wheelMildItem.Click += delegate { SetWheelFixPreset(WheelFilterPreset.Mild); };
             wheelStrongItem.Click += delegate { SetWheelFixPreset(WheelFilterPreset.Strong); };
@@ -3267,6 +3522,9 @@ namespace ToDeskModPlus
             wheelStatsItem = new ToolStripMenuItem("已拦截回跳: 0 次");
             wheelStatsItem.Enabled = false;
 
+            ToolStripMenuItem wheelExportTraceItem = new ToolStripMenuItem("导出最近滚轮轨迹（诊断）…");
+            wheelExportTraceItem.Click += delegate { ExportWheelTrace(); };
+
             ToolStripMenuItem wheelResetStatsItem = new ToolStripMenuItem("重置拦截计数");
             wheelResetStatsItem.Click += delegate { ResetWheelStats(); };
 
@@ -3274,12 +3532,14 @@ namespace ToDeskModPlus
             {
                 wheelFixEnabledItem,
                 new ToolStripSeparator(),
+                wheelAutoItem,
                 wheelStandardItem,
                 wheelMildItem,
                 wheelStrongItem,
                 new ToolStripSeparator(),
                 wheelOnlyInjectedItem,
                 wheelStatsItem,
+                wheelExportTraceItem,
                 wheelResetStatsItem
             });
 
@@ -3680,6 +3940,27 @@ namespace ToDeskModPlus
             RefreshUiState();
         }
 
+        private void ExportWheelTrace()
+        {
+            if (wheelEngine == null) return;
+            try
+            {
+                string fileName = "wheel_trace_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".txt";
+                string path = Path.Combine(baseDir, fileName);
+                string presetLabel = WheelFilterProfile.FromPreset(config.WheelFixPreset).Key;
+                string report = wheelEngine.ExportTraceReport(presetLabel);
+                File.WriteAllText(path, report, new UTF8Encoding(false));
+                WriteLog("已导出滚轮诊断轨迹: " + fileName);
+                OpenFileWithNotepad(path);
+            }
+            catch (Exception ex)
+            {
+                WriteLog("导出滚轮诊断轨迹失败：" + ex.Message);
+                MessageBox.Show("导出失败：" + ex.Message, "ToDesk MOD+",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         internal void SetImageFit(ImageFitMode fit)
         {
             config.ImageFit = fit;
@@ -4059,13 +4340,22 @@ namespace ToDeskModPlus
                 if (wheelFixEnabledItem != null)
                 {
                     wheelFixEnabledItem.Checked = config.WheelFixEnabled;
+                    if (wheelAutoItem != null) wheelAutoItem.Checked = config.WheelFixPreset == WheelFilterPreset.Auto;
                     wheelStrongItem.Checked = config.WheelFixPreset == WheelFilterPreset.Strong;
                     wheelStandardItem.Checked = config.WheelFixPreset == WheelFilterPreset.Standard;
                     wheelMildItem.Checked = config.WheelFixPreset == WheelFilterPreset.Mild;
                     wheelOnlyInjectedItem.Checked = config.WheelFixOnlyInjected;
                     long blk = wheelEngine != null ? wheelEngine.BlockedCount : 0;
                     long tot = wheelEngine != null ? wheelEngine.TotalInjected : 0;
-                    wheelStatsItem.Text = string.Format("已拦截回跳: {0} 次 (远控总计 {1})", blk, tot);
+                    if (config.WheelFixPreset == WheelFilterPreset.Auto && wheelEngine != null)
+                    {
+                        wheelStatsItem.Text = string.Format("已拦 {0}/{1} · P90窗 {2}ms ({3}样本)",
+                            blk, tot, wheelEngine.VerticalAdaptiveWindowMs, wheelEngine.VerticalAdaptiveSamples);
+                    }
+                    else
+                    {
+                        wheelStatsItem.Text = string.Format("已拦截回跳: {0} 次 (远控总计 {1})", blk, tot);
+                    }
                 }
 
                 modeToDeskAutoItem.Checked = config.Mode == DetectMode.ToDeskAuto;
@@ -4517,7 +4807,55 @@ namespace ToDeskModPlus
                     reg5 = reg5 && !strongFilter.ShouldPass(120, 0x01u, t, true, out blk); t += 40;
                 }
 
-                bool regressionOk = reg1 && reg2 && reg3 && reg4 && reg5;
+                // 7i. 回归测试 6：自适应 P90 动态学习（确认 160ms 与 180ms 毛刺后自动提升窗口，并拦截后续 150ms 抖动）
+                WheelAntiBounceFilter autoFilter = new WheelAntiBounceFilter(WheelFilterProfile.FromPreset(WheelFilterPreset.Auto));
+                bool reg6 = autoFilter.ShouldPass(-120, 0x01u, 1000, true, out blk)
+                    && autoFilter.ShouldPass(-120, 0x01u, 1030, true, out blk)
+                    && autoFilter.ShouldPass(-120, 0x01u, 1060, true, out blk)
+                    && !autoFilter.ShouldPass(120, 0x01u, 1220, true, out blk) // 160ms opp -> blocked
+                    && autoFilter.ShouldPass(-120, 0x01u, 1280, true, out blk) // confirmed bounce 160ms -> win=185ms
+                    && !autoFilter.ShouldPass(120, 0x01u, 1460, true, out blk) // 180ms opp -> blocked
+                    && autoFilter.ShouldPass(-120, 0x01u, 1520, true, out blk) // confirmed bounce 180ms -> win=205ms
+                    && autoFilter.ShouldPass(-120, 0x01u, 1830, true, out blk)
+                    && autoFilter.ShouldPass(-120, 0x01u, 1860, true, out blk)
+                    && autoFilter.ShouldPass(-120, 0x01u, 1890, true, out blk)
+                    && !autoFilter.ShouldPass(120, 0x01u, 2040, true, out blk) // 150ms <= 205ms burst blocked
+                    && autoFilter.AdaptiveSampleCount >= 2
+                    && autoFilter.AdaptiveWindowMs >= 180
+                    && autoFilter.AdaptiveWindowMs <= 280;
+
+                // 7j. 回归测试 7：速度感知（Smart Momentum 慢速微调时，均衡档由 3 格自动放宽到 2 格反转）
+                stdFilter.Reset();
+                bool reg7 = stdFilter.ShouldPass(-120, 0x01u, 1000, true, out blk)
+                    && stdFilter.ShouldPass(-120, 0x01u, 1220, true, out blk)
+                    && stdFilter.ShouldPass(-120, 0x01u, 1440, true, out blk)
+                    && !stdFilter.ShouldPass(120, 0x01u, 1540, true, out blk) // 1st opposite blocked
+                    && stdFilter.ShouldPass(120, 0x01u, 1580, true, out blk); // 2nd opposite flips & passes
+
+                // 7k. 回归测试 8：水平滚轮独立通道隔离 + 内存级诊断轨迹导出
+                bool reg8 = false;
+                string traceReport = string.Empty;
+                using (WheelAntiBounceEngine traceEng = new WheelAntiBounceEngine())
+                {
+                    bool v1 = traceEng.ProcessWheelEvent(Native.WM_MOUSEWHEEL, -120, 0x01u, 1000, out blk);
+                    bool v2 = traceEng.ProcessWheelEvent(Native.WM_MOUSEWHEEL, -120, 0x01u, 1030, out blk);
+                    bool v3 = traceEng.ProcessWheelEvent(Native.WM_MOUSEWHEEL, -120, 0x01u, 1060, out blk);
+                    bool h1 = traceEng.ProcessWheelEvent(Native.WM_MOUSEHWHEEL, 120, 0x01u, 1070, out blk);
+                    bool h2 = traceEng.ProcessWheelEvent(Native.WM_MOUSEHWHEEL, 120, 0x01u, 1100, out blk);
+                    bool h3 = traceEng.ProcessWheelEvent(Native.WM_MOUSEHWHEEL, 120, 0x01u, 1130, out blk);
+                    bool vGlitch = !traceEng.ProcessWheelEvent(Native.WM_MOUSEWHEEL, 120, 0x01u, 1140, out blk);
+                    bool hPass = traceEng.ProcessWheelEvent(Native.WM_MOUSEHWHEEL, 120, 0x01u, 1150, out blk);
+                    bool hGlitch = !traceEng.ProcessWheelEvent(Native.WM_MOUSEHWHEEL, -120, 0x01u, 1160, out blk);
+                    bool vPass = traceEng.ProcessWheelEvent(Native.WM_MOUSEWHEEL, -120, 0x01u, 1170, out blk);
+                    traceReport = traceEng.ExportTraceReport("Standard");
+                    reg8 = v1 && v2 && v3 && h1 && h2 && h3 && vGlitch && hPass && hGlitch && vPass
+                        && traceReport.IndexOf(" V  delta=", StringComparison.Ordinal) >= 0
+                        && traceReport.IndexOf(" H  delta=", StringComparison.Ordinal) >= 0
+                        && traceReport.IndexOf("BLOCK", StringComparison.Ordinal) >= 0
+                        && traceReport.IndexOf("PASS", StringComparison.Ordinal) >= 0;
+                }
+
+                bool regressionOk = reg1 && reg2 && reg3 && reg4 && reg5 && reg6 && reg7 && reg8;
                 filterOk = filterOk && regressionOk;
 
                 bool hookStartOk = false;
