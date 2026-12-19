@@ -1,0 +1,50 @@
+# =======================================================
+# ToDesk 隐私防窥屏 配置文件模板（UTF-8）
+# 首次运行程序会自动生成 ToDeskPrivacyScreen.config，
+# 也可将本文件复制重命名为 ToDeskPrivacyScreen.config 后修改。
+# =======================================================
+# 检测模式：ToDeskAuto(ToDesk智能自动,推荐) / Window(窗口规则) / Process(进程) / Manual(手动)
+Mode=ToDeskAuto
+
+# 遮罩显示模式：Black(纯黑屏) / Image(自定义伪装图片) / LockScreen(假锁屏) / MonitorOff(关闭物理显示器)
+DisplayMode=Black
+
+# 自定义伪装图片路径（支持相对路径如 mask.png 或完整路径）
+ImagePath=
+
+# 图片填充方式：Fill(等比裁剪铺满,无黑边) / Fit(等比居中) / Stretch(拉伸铺满)
+ImageFit=Fill
+
+# 假锁屏模式底部提示文字
+LockText=系统已锁定 · 请勿操作
+
+# 检测到远控连接后延迟开启毫秒数 / 断开后延迟恢复毫秒数
+DetectDelayMs=1000
+RestoreDelayMs=2000
+
+# 监视的进程名（Process 模式 / 学习模式使用，可多行）
+Process=ToDesk.exe
+Process=SunloginClient.exe
+Process=RustDesk.exe
+
+# 窗口标题关键字（Window 模式使用，可多行）
+WindowKeyword=远程控制
+
+# 窗口类名关键字（Window 模式使用，可多行）
+WindowClass=TODESK_CLIENT
+
+# 开机自启：1 / 0
+AutoStart=0
+# 学习模式（窗口侦探）：1 / 0
+LearnMode=0
+# 启动时显示远控端控制面板：1 / 0
+ShowPanelOnStart=1
+# 防窥开启时隐藏本机物理鼠标（不影响远控端）：1 / 0
+HideCursor=1
+
+# 全局热键 - 开/关切换（例如 Control+Alt+B，留空禁用）
+Hotkey=Control+Alt+B
+# 一键解开黑屏热键 - 单个按键（仅黑屏/防窥开启时生效，例如 F9，留空禁用）
+UnlockHotkey=F9
+# 一键锁定黑屏热键 - 联合按键（例如 Control+Alt+L，留空禁用）
+LockHotkey=Control+Alt+L
