@@ -1,63 +1,160 @@
+<div align="center">
+
 # ToDesk 隐私防窥屏 (`ToDeskPrivacyScreen`)
 
-融合开源项目 `Yunchuan898/remote-desktop-blackscreen`（远控自动检测 + 远控端可见控制面板）与 `HMawa/privacy-screen`（纯黑屏 / 自定义伪装图片 / 假锁屏切换），并针对 Windows 11 双屏混合 DPI 与 ToDesk 进程/窗口特征做了专门适配。
+**零第三方依赖的 Windows 单文件远控防窥屏工具**  
+本机物理屏幕黑屏 / 伪装图片 / 假锁屏 / 息屏，远控端完全透视操作
 
-## 目录文件
+![Windows 10 2004+ / 11](https://img.shields.io/badge/Windows-10%202004%2B%20%7C%2011-0078D4?logo=windows&logoColor=white)
+![.NET Framework 4.x](https://img.shields.io/badge/.NET%20Framework-4.x%20(Zero%20Deps)-512BD4?logo=dotnet&logoColor=white)
+![Single-File C#](https://img.shields.io/badge/Source-Single--File%20C%23-239120?logo=csharp&logoColor=white)
+![MIT License](https://img.shields.io/badge/License-MIT-green.svg)
 
-- `ToDeskPrivacyScreen.cs`：完整 C# 源码（基于系统自带 .NET Framework 4.x 编译，零第三方依赖）
-- `ToDeskPrivacyScreen.config.example`：默认配置文件模板（首次运行程序会自动生成 `ToDeskPrivacyScreen.config`，也可自行复制重命名使用）
-- `build.ps1`：一键本地编译脚本（运行后生成单文件绿色可执行程序 `ToDeskPrivacyScreen.exe`）
-- `selfcheck.ps1`：显示器枚举、抓屏豁免、热键注册与配置/图片加载一键自检脚本
-- `LICENSE`：MIT 开源协议
+</div>
 
-## 快速使用
+---
 
-1. **先关闭 ToDesk 官方隐私屏**：避免官方黑屏与第三方遮罩叠加导致冲突；如需要防旁人误碰实体键鼠，可仅开启 ToDesk 免费自带的**「禁用被控端键鼠」**。
-2. **编译并启动程序**：先运行 `.\build.ps1` 编译生成 `ToDeskPrivacyScreen.exe`，再双击运行即可（首次运行会自动在同目录生成 `ToDeskPrivacyScreen.config`）。
-   - 启动后程序常驻系统托盘，并在主屏右上角显示一个**远控端可见的控制面板**。
-   - 默认处于 `ToDeskAuto`（ToDesk 智能自动）模式：检测到 ToDesk 远控会话连接约 1 秒后自动开启本机遮罩，断开约 2 秒后自动恢复。
-3. **随时切换显示效果**：
-   - 在右上角控制面板或托盘右键菜单中，可一键切换：
-     - **纯黑屏**：本地物理屏全黑，远控端完全透视操作。
-     - **伪装图片**：点击「选择伪装图片…」挑选任意 PNG/JPG/BMP/GIF 图片（支持「填充裁剪 / 等比居中 / 拉伸铺满」），加载到内存且不锁磁盘原文件，可随时替换覆盖图片。
-     - **假锁屏**：自动读取当前桌面壁纸加暗色蒙层，居中显示时间日期与自定义锁定提示文字（本地像锁屏，远控端照常操作）。
-     - **息屏断电**：通过系统电源指令关闭物理显示器背光（适合特殊驱动绕过抓屏豁免的场景）。
-   - **隐藏本机物理鼠标**（默认开启）：开启防窥时通过 Windows 原生 `MagShowSystemCursor` 隐藏本地物理屏幕上的鼠标指针，防止旁人看到光标移动，同时不影响 ToDesk 远控端正常显示光标（可在面板或托盘菜单随时开关）。
+在办公室、宿舍或公共场合远程控制家里/工位电脑时，不想让屏幕前的人看到你在操作什么？  
+**ToDeskPrivacyScreen** 基于 Windows 原生 DWM 抓屏豁免接口（`WDA_EXCLUDEFROMCAPTURE`）打造：遮罩层只盖住本机物理显示器，**远控画面完全透明可见**，并且自带一个只有远控端能看到的控制面板，零订阅、零插件、一键编译即用。
 
-## 防锁死与快捷键
+## 界面预览
 
-无论本地屏幕处于黑屏、伪装图还是假锁屏状态，都有四种方式随时开关或恢复：
+| 远控端可见控制面板 | 图形化快捷键录制 |
+| :---: | :---: |
+| ![远控端可见控制面板](assets/panel-preview.png) | ![图形化快捷键录制](assets/hotkey-dialog-preview.png) |
 
-1. **全局快捷键**：
-   - **一键解开黑屏（单个按键）**：默认 `F9`，可在面板或托盘点击 **「设置快捷键…」** 自定义（也可在 `ToDeskPrivacyScreen.config` 中修改 `UnlockHotkey=`）。该单键**仅在黑屏/防窥开启期间注册生效**，平时完全释放，不会影响日常打字或游戏。
-   - **一键再锁定黑屏（联合按键）**：默认 `Ctrl + Alt + L`（`LockHotkey=`），按下后立即再次锁定黑屏（若已黑屏则保持锁定，不会误切回正常显示）。
-   - **总开关热键（开/关切换）**：默认 `Ctrl + Alt + B`（`Hotkey=`）。
-   - 在面板点击 **「设置快捷键…」** 或右键托盘菜单选择 **「设置快捷键…」**，即可通过图形界面直接按下按键录制上述三组热键（含系统占用冲突即时检测）。
-2. **远控端控制面板**：该面板**刻意不开启抓屏排除**，所以本机前面的人看不见它（被遮罩挡住），但 ToDesk 远控端清晰可见且可直接用鼠标点击切换。
-3. **托盘双击 / 右键菜单**：双击托盘图标切换开关，右键可改模式、恢复自动接管、打开配置或查看日志。
-4. **物理兜底**：点击任务管理器结束 `ToDeskPrivacyScreen.exe` 进程即可立即清除遮罩。
+> 控制面板刻意不开启抓屏排除：本机前面的人被遮罩挡住看不到它，远控端却能清晰操作。
 
-> 提示：手动开关后会进入「手动接管中」状态；点击面板「恢复自动」按钮，或者等当前远控会话状态发生真实变化（例如断开后下次重连）时会自动退出手动接管。
+## 核心特性
 
-## 编译与自检
+### 远控自动识别
+- 默认开启 **`ToDeskAuto` 智能检测**：检测到 ToDesk 远控会话连接后约 **1 秒**自动开启防窥遮罩，断开约 **2 秒**后自动恢复。
+- 同时支持 **窗口关键字/类名**、**进程存在检测** 与 **仅手动开关** 模式，配置文件中已预置 `ToDesk.exe`、`SunloginClient.exe`、`RustDesk.exe`，可按需扩展到向日葵、RustDesk 等远控工具。
 
-如需编译或修改源码后重新编译：
+### 四种遮罩效果
+| 模式 | 效果说明 |
+| --- | --- |
+| **纯黑屏**（`Black`） | 本地物理屏全黑，远控端完全透视正常操作 |
+| **伪装图片**（`Image`） | 任意 `PNG / JPG / BMP / GIF` 图片，内存加载**不锁磁盘原文件**，支持「填充裁剪 / 等比居中 / 拉伸铺满」 |
+| **假锁屏**（`LockScreen`） | 自动读取当前桌面壁纸加暗色蒙层，居中显示时间日期与自定义锁定提示文字 |
+| **息屏断电**（`MonitorOff`） | 通过系统电源指令关闭物理显示器背光，适合彻底灭屏或绕过特殊显卡驱动场景 |
+
+### 顺手的快捷键与防锁死设计
+- **一键单键解开黑屏**（默认 `F9`）：**仅在黑屏/防窥开启期间动态注册生效**，恢复显示后立即释放键位，平时打字、玩游戏完全零干扰。
+- **一键组合键再锁定黑屏**（默认 `Ctrl + Alt + L`）：幂等锁定，按下后立刻盖上遮罩（若已黑屏则保持锁定，不会误切回正常显示）。
+- **总开关热键**（默认 `Ctrl + Alt + B`）：随时在开启与恢复之间切换。
+- **四重防锁死兜底**：全局快捷键（含图形化录键与系统占用冲突检测）+ 远控端可见控制面板 + 系统托盘双击/右键菜单 + 任务管理器结束 `ToDeskPrivacyScreen.exe` 进程。
+
+### 防窥细节打磨
+- **隐藏本机物理鼠标**（默认开启）：防窥期间调用 Windows 原生 `MagShowSystemCursor` 隐藏本地光标，旁人看不到鼠标乱动，远控端指针照常显示。
+- **多屏混合 DPI 精准覆盖**：启用 `Per-Monitor Aware V2`，枚举每块物理显示器真实像素坐标，避免高分屏/副屏留白或偏移。
+- **三层 Z 序抢占压制**：结合 `WM_WINDOWPOSCHANGED`、`SetWinEventHook`（前台切换 / 窗口显示与重排监听）和 `120ms` 轻量兜底巡检，防止其他普通 `TopMost` 悬浮提示条压到黑屏上方。自动跳过系统高层窗口（`Band > myBand`）与兄弟遮罩，不闪烁、不争抢焦点。
+
+### 单文件零依赖
+- 全部源码仅一个 [ToDeskPrivacyScreen.cs](ToDeskPrivacyScreen.cs)，直接调用 Windows 自带 .NET Framework 4.x `csc.exe` 编译成约 **70 KB** 的绿色单文件 `.exe`，无需安装额外运行时或第三方库。
+
+## 快速开始
+
+### 环境要求
+- Windows 10 **2004 (Build 19041)+** 或 Windows 11（支持 `WDA_EXCLUDEFROMCAPTURE` 的系统版本）
+- 系统内置 .NET Framework 4.x（Windows 10/11 默认已自带）
+
+### 编译与运行
+
+1. **先关闭 ToDesk 官方隐私屏**，避免官方黑屏与本工具遮罩叠加冲突。如需防止旁人误碰实体键鼠，可仅开启 ToDesk 自带的**「禁用被控端键鼠」**。
+2. 克隆或下载仓库后，在项目目录运行编译脚本：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-运行自检（验证物理屏识别、`WDA_EXCLUDEFROMCAPTURE` 实机抓屏豁免、ToDesk 检测、配置往返、图片加载、光标隐藏与热键注册）：
+3. 双击生成的 `ToDeskPrivacyScreen.exe` 启动：
+   - 程序常驻系统托盘，并在主屏右上角显示远控端可见的控制面板。
+   - 首次运行会自动生成 `ToDeskPrivacyScreen.config`（也可以从 `ToDeskPrivacyScreen.config.example` 复制改名后预先调整）。
+
+## 快捷键与常用配置
+
+### 默认快捷键
+
+| 功能 | 默认快捷键 | 配置项 | 生效逻辑 |
+| --- | --- | --- | --- |
+| 一键解开黑屏（单个按键） | `F9` | `UnlockHotkey` | **仅遮罩开启期间注册**，恢复显示即刻释放 |
+| 一键再锁定黑屏（联合按键） | `Ctrl + Alt + L` | `LockHotkey` | 常驻监听；已黑屏时保持锁定不误切 |
+| 总开关热键（开 / 关切换） | `Ctrl + Alt + B` | `Hotkey` | 常驻监听；需至少包含一个修饰键 |
+
+> 点击面板或右键托盘菜单中的 **「设置快捷键…」** 即可直接按下键盘录键（兼容中文输入法环境），支持留空禁用、恢复默认及系统占用冲突实时检测。
+
+### 常用配置项（见 [ToDeskPrivacyScreen.config.example](ToDeskPrivacyScreen.config.example)）
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `Mode` | `ToDeskAuto` | 检测模式：`ToDeskAuto` / `Window` / `Process` / `Manual` |
+| `DisplayMode` | `Black` | 遮罩显示模式：`Black` / `Image` / `LockScreen` / `MonitorOff` |
+| `ImagePath` | 空 | 自定义伪装图片路径（支持相对路径或完整路径） |
+| `ImageFit` | `Fill` | 图片填充方式：`Fill`（填充裁剪）/ `Fit`（等比居中）/ `Stretch`（拉伸铺满） |
+| `LockText` | `系统已锁定 · 请勿操作` | 假锁屏模式底部提示文字 |
+| `DetectDelayMs` / `RestoreDelayMs` | `1000` / `2000` | 远控连接后延迟开启 / 断开后延迟恢复（毫秒） |
+| `HideCursor` | `1` | 防窥开启时隐藏本机物理鼠标（`1` / `0`） |
+| `ShowPanelOnStart` | `1` | 启动时显示远控端控制面板（`1` / `0`） |
+| `AutoStart` | `0` | 开机自启（`1` / `0`，写入 `HKCU\...\Run`） |
+
+### 目录结构
+
+```text
+ToDeskPrivacyScreen/
+├── ToDeskPrivacyScreen.cs              # 完整单文件 C# 源码（零第三方依赖）
+├── ToDeskPrivacyScreen.config.example  # 默认配置模板（首次运行自动生成 .config）
+├── build.ps1                           # 一键编译脚本（输出 ToDeskPrivacyScreen.exe）
+├── selfcheck.ps1                       # 7 项实机自动化自检脚本
+├── assets/                             # README 界面预览图
+└── LICENSE                             # MIT 开源协议
+```
+
+## 实机自检 (`selfcheck.ps1`)
+
+编译后可运行自检脚本验证核心能力是否在本机正常生效：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\selfcheck.ps1
 ```
 
-## 彻底卸载
+自检涵盖 **7 项实机测试**：
+1. 物理显示器枚举（Per-Monitor V2 像素边界）
+2. `WDA_EXCLUDEFROMCAPTURE` 抓屏豁免 DWM 实测
+3. `ToDeskAuto` 会话检测逻辑执行校验
+4. 配置项读写往返（含空值禁用热键）与非锁盘图片加载
+5. `MagShowSystemCursor` 本机鼠标隐藏与恢复
+6. 单键解锁与组合键锁定 `RegisterHotKey` 注册探测
+7. `ZOrderGuard` 顶层 Z 序抢占压制与 `SetWinEventHook` 验证
 
-1. 右键托盘图标 → 若勾选过「开机自启」，先取消勾选 → 点击「退出」。
-2. 直接删除程序所在文件夹即可（程序不写入其他安装目录，自启项仅存放在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `ToDeskPrivacyScreen`）。
+## 常见问题（FAQ）
 
-## 开源协议
+<details>
+<summary><b>Q1：纯黑屏时笔记本屏幕还有轻微发灰的背光亮？</b></summary>
 
-本项目基于 [MIT License](LICENSE) 开源。
+这是 IPS / LCD 屏幕的正常物理特性（显示纯黑像素时背光灯仍会微弱发光）。如果希望连背光也彻底熄灭，可在控制面板或托盘菜单切换为 **「息屏断电」** 模式（部分显卡驱动或防休眠工具可能会重新唤醒显示器，按实际环境选择即可）。
+</details>
+
+<details>
+<summary><b>Q2：为什么远控端看得到控制面板，本机前面的人看不到？</b></summary>
+
+全屏遮罩窗开启了 `WDA_EXCLUDEFROMCAPTURE` 且始终置顶，因此本机物理屏幕上只能看到遮罩；而远控端采集画面时 DWM 会自动过滤掉遮罩层，控制面板又刻意不开启抓屏排除，从而实现「本机被遮挡、远控可操作」的效果。
+</details>
+
+<details>
+<summary><b>Q3：手动按快捷键开关后，怎么切回自动检测？</b></summary>
+
+手动开关后会进入「手动接管中」状态，防止下一秒又被自动检测改回去。点击面板上的 **「恢复自动」** 或托盘右键 **「恢复自动接管」** 即可立刻恢复；此外，当远控会话状态发生真实变化（例如断开后下次重新连接）时也会自动退出手动接管。
+</details>
+
+<details>
+<summary><b>Q4：如何彻底卸载？</b></summary>
+
+1. 右键系统托盘图标 → 若勾选过「开机自启」，先取消勾选 → 点击「退出」。
+2. 直接删除程序所在文件夹即可（本工具不写入其他安装目录，自启项仅位于 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `ToDeskPrivacyScreen`）。
+</details>
+
+## 致谢与开源协议
+
+- 思路融合自 [Yunchuan898/remote-desktop-blackscreen](https://github.com/Yunchuan898/remote-desktop-blackscreen)（远控自动检测 + 远控端可见控制面板）与 [HMawa/privacy-screen](https://github.com/HMawa/privacy-screen)（纯黑屏 / 自定义伪装图片 / 假锁屏切换），并针对 Windows 11 混合 DPI、ToDesk 窗口特征、单/组合快捷键、隐藏物理光标与 Z 序防压盖做了深度适配与重写。
+- 本项目基于 [MIT License](LICENSE) 开源。
