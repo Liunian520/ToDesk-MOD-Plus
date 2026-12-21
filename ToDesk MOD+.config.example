@@ -46,6 +46,8 @@ HideCursor=1
 Hotkey=Control+Alt+B
 # 一键解开黑屏热键 - 单个按键（仅黑屏/防窥开启时生效，例如 F9，留空禁用）
 UnlockHotkey=F9
+# 单键解开黑屏仅限本机物理键盘（防止平板/手机远控键盘误触）：1 / 0
+UnlockPhysicalOnly=1
 # 一键锁定黑屏热键 - 联合按键（例如 Control+Alt+L，留空禁用）
 LockHotkey=Control+Alt+L
 

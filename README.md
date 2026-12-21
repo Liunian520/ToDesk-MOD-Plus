@@ -40,7 +40,7 @@
 | **息屏断电**（`MonitorOff`） | 通过系统电源指令关闭物理显示器背光，适合彻底灭屏或绕过特殊显卡驱动场景 |
 
 ### 顺手快捷键与四重防锁死
-- **一键单键解开黑屏**（默认 `F9`）：**仅在黑屏/防窥开启期间动态注册生效**，恢复显示后立即释放键位，平时打字、玩游戏完全零干扰。
+- **一键单键解开黑屏**（默认 `F9`）：**仅在黑屏/防窥开启期间启用独立 `WH_KEYBOARD_LL` 低级钩子**，默认开启 `UnlockPhysicalOnly=1` **仅响应本机物理键盘**（平板 / 手机远控注入按键直接放行，打字绝不误解锁）；恢复显示后立即释放钩子，平时打字、玩游戏完全零干扰。
 - **一键组合键再锁定黑屏**（默认 `Ctrl + Alt + L`）：幂等锁定，按下后立刻盖上遮罩（若已黑屏则保持锁定，不会误切回正常显示）。
 - **总开关热键**（默认 `Ctrl + Alt + B`）：随时在开启与恢复之间切换。
 - **四重防锁死兜底**：全局快捷键（图形化录键 + 系统占用冲突实时检测）+ 远控端可见控制面板 + 系统托盘双击/右键菜单 + 任务管理器结束 `ToDesk MOD+.exe` 进程。
@@ -98,7 +98,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 | 功能 | 默认快捷键 | 配置项 | 生效逻辑 |
 | --- | --- | --- | --- |
-| 一键解开黑屏（单个按键） | `F9` | `UnlockHotkey` | **仅遮罩开启期间注册**，恢复显示即刻释放 |
+| 一键解开黑屏（单个按键） | `F9` | `UnlockHotkey` | **仅遮罩开启期间挂钩**，默认仅响应本机物理键盘（`UnlockPhysicalOnly=1`），远控端打字不误触 |
 | 一键再锁定黑屏（联合按键） | `Ctrl + Alt + L` | `LockHotkey` | 常驻监听；已黑屏时保持锁定不误切 |
 | 总开关热键（开 / 关切换） | `Ctrl + Alt + B` | `Hotkey` | 常驻监听；需至少包含一个修饰键 |
 
@@ -117,6 +117,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 | `HideCursor` | `1` | 防窥开启时隐藏本机物理鼠标（`1` / `0`） |
 | `ShowPanelOnStart` | `1` | 启动时显示远控端控制面板（`1` / `0`） |
 | `AutoStart` | `0` | 开机自启（`1` / `0`，写入 `HKCU\...\Run` 下的 `ToDesk MOD+`） |
+| `UnlockPhysicalOnly` | `1` | `1` = 单键解锁仅限本机物理键盘（过滤 `LLKHF_INJECTED` 远控注入按键）；`0` = 不区分来源 |
 | `WheelFixEnabled` | `1` | 开启远控鼠标滚轮防回跳（`1` / `0`） |
 | `WheelFixPreset` | `Standard` | 滚轮防回跳强度：`Auto` / `Standard` / `Fast` / `Strong` |
 | `WheelFixOnlyInjected` | `1` | `1` = 仅过滤远控注入滚轮（不影响本机鼠标）；`0` = 过滤全部滚轮 |
@@ -128,12 +129,12 @@ ToDesk-MOD-Plus/
 ├── ToDesk MOD+.cs               # 完整单文件 C# 源码（零第三方依赖）
 ├── ToDesk MOD+.config.example   # 默认配置模板（首次运行自动生成 .config）
 ├── build.ps1                    # 一键编译脚本（输出 ToDesk MOD+.exe）
-├── selfcheck.ps1                # 8 项实机自动化自检脚本
+├── selfcheck.ps1                # 9 项实机自动化自检脚本
 ├── assets/                      # README 界面预览图
 └── LICENSE                      # MIT 开源协议
 ```
 
-## 8 项实机自检 (`selfcheck.ps1`)
+## 9 项实机自检 (`selfcheck.ps1`)
 
 编译后可运行自检脚本验证各项核心能力：
 
@@ -141,15 +142,16 @@ ToDesk-MOD-Plus/
 powershell -ExecutionPolicy Bypass -File .\selfcheck.ps1
 ```
 
-自检覆盖以下 **8 项实机测试**：
+自检覆盖以下 **9 项实机测试**：
 1. 物理显示器枚举（Per-Monitor V2 像素边界）
 2. `WDA_EXCLUDEFROMCAPTURE` 抓屏豁免 DWM 实测
 3. `ToDeskAuto` 会话检测逻辑执行校验
-4. 配置项读写往返（含热键禁用与滚轮参数）与非锁盘图片加载
+4. 配置项读写往返（含热键禁用、`UnlockPhysicalOnly` 与滚轮参数）与非锁盘图片加载
 5. `MagShowSystemCursor` 本机鼠标隐藏与恢复
 6. 单键解锁与组合键锁定 `RegisterHotKey` 注册探测
 7. `WheelAntiBounce` 四档滤波（含自适应 P90、速度感知、零预热/防饿死/防陷阱回归、水平通道隔离与轨迹导出）及独立 `WH_MOUSE_LL` 钩子线程启停
 8. `ZOrderGuard` 顶层 Z 序抢占压制与 `SetWinEventHook` 验证
+9. `PhysicalUnlockGuard` 本机物理/远控注入键盘信号隔离判定与独立 `WH_KEYBOARD_LL` 钩子线程启停
 
 ## 常见问题（FAQ）
 

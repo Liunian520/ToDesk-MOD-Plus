@@ -16,7 +16,13 @@ namespace ToDeskModPlus
 {
     internal static class Native
     {
+        public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_KEYUP = 0x0101;
+        public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_SYSKEYUP = 0x0105;
+        public const int WM_APP_PHYSICAL_UNLOCK = 0x8001;
         public const int WM_MOUSEWHEEL = 0x020A;
         public const int WM_MOUSEHWHEEL = 0x020E;
         public const int WM_QUIT = 0x0012;
@@ -44,9 +50,15 @@ namespace ToDeskModPlus
         public const uint MOD_WIN = 0x8;
         public const uint MOD_NOREPEAT = 0x4000;
 
+        public const int VK_SHIFT = 0x10;
+        public const int VK_CONTROL = 0x11;
+        public const int VK_MENU = 0x12;
         public const int VK_LWIN = 0x5B;
         public const int VK_RWIN = 0x5C;
         public const uint MAPVK_VSC_TO_VK_EX = 3;
+        public const uint LLKHF_LOWER_IL_INJECTED = 0x02u;
+        public const uint LLKHF_INJECTED = 0x10u;
+        public const uint LLKHF_INJECTED_MASK = 0x12u;
 
         public const uint WDA_NONE = 0x00;
         public const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
@@ -74,6 +86,7 @@ namespace ToDeskModPlus
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
         public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+        public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
         public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -245,6 +258,12 @@ namespace ToDeskModPlus
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UnhookWindowsHookEx(IntPtr hhk);
@@ -1042,6 +1061,219 @@ namespace ToDeskModPlus
         }
     }
 
+    internal static class PhysicalUnlockEvaluator
+    {
+        public static bool ShouldTrigger(int msg, uint vkCode, uint flags, uint targetVk, bool physicalOnly, bool hasModifier)
+        {
+            if (targetVk == 0) return false;
+            if (msg != Native.WM_KEYDOWN && msg != Native.WM_SYSKEYDOWN) return false;
+            if (vkCode != targetVk) return false;
+            if (hasModifier) return false;
+            if (physicalOnly && (flags & Native.LLKHF_INJECTED_MASK) != 0u) return false;
+            return true;
+        }
+    }
+
+    internal sealed class PhysicalUnlockHookEngine : IDisposable
+    {
+        private readonly object _lifecycleLock = new object();
+        private long _notifyHwndVal;
+        private volatile uint _targetVk;
+        private volatile bool _physicalOnly = true;
+        private int _resetKeyUpFlag;
+        private bool _swallowPendingKeyUp;
+        private long _ignoredInjectedCount;
+
+        private Thread _hookThread;
+        private volatile uint _hookThreadId;
+        private volatile bool _hookActive;
+        private IntPtr _hookHandle = IntPtr.Zero;
+        private Native.LowLevelKeyboardProc _hookProc;
+
+        public bool IsHookActive
+        {
+            get { return _hookActive; }
+        }
+
+        public long IgnoredInjectedCount
+        {
+            get { return Interlocked.Read(ref _ignoredInjectedCount); }
+        }
+
+        public bool Start(IntPtr notifyHwnd, uint targetVk, bool physicalOnly)
+        {
+            lock (_lifecycleLock)
+            {
+                if (notifyHwnd == IntPtr.Zero || targetVk == 0)
+                {
+                    StopInternal();
+                    return true;
+                }
+
+                Interlocked.Exchange(ref _notifyHwndVal, notifyHwnd.ToInt64());
+                _targetVk = targetVk;
+                _physicalOnly = physicalOnly;
+                Interlocked.Exchange(ref _resetKeyUpFlag, 1);
+
+                if (_hookThread != null && _hookThread.IsAlive && _hookActive)
+                {
+                    return true;
+                }
+
+                StopInternal();
+
+                using (ManualResetEvent readyEvent = new ManualResetEvent(false))
+                {
+                    bool installed = false;
+                    _hookThread = new Thread(delegate()
+                    {
+                        Native.MSG msg;
+                        _hookThreadId = Native.GetCurrentThreadId();
+                        Native.PeekMessage(out msg, IntPtr.Zero, 0, 0, Native.PM_NOREMOVE);
+
+                        _hookProc = HookCallback;
+                        _hookHandle = Native.SetWindowsHookEx(
+                            Native.WH_KEYBOARD_LL,
+                            _hookProc,
+                            Native.GetModuleHandle(null),
+                            0);
+                        installed = (_hookHandle != IntPtr.Zero);
+                        _hookActive = installed;
+                        readyEvent.Set();
+
+                        if (!installed)
+                        {
+                            _hookThreadId = 0;
+                            return;
+                        }
+
+                        try
+                        {
+                            int ret;
+                            while ((ret = Native.GetMessage(out msg, IntPtr.Zero, 0, 0)) > 0)
+                            {
+                                Native.TranslateMessage(ref msg);
+                                Native.DispatchMessage(ref msg);
+                            }
+                        }
+                        finally
+                        {
+                            if (_hookHandle != IntPtr.Zero)
+                            {
+                                Native.UnhookWindowsHookEx(_hookHandle);
+                                _hookHandle = IntPtr.Zero;
+                            }
+                            _hookActive = false;
+                            _hookThreadId = 0;
+                        }
+                    });
+                    _hookThread.IsBackground = true;
+                    _hookThread.Priority = ThreadPriority.AboveNormal;
+                    _hookThread.Name = "PhysicalUnlockHookThread";
+                    _hookThread.Start();
+
+                    readyEvent.WaitOne(2000);
+                    return installed;
+                }
+            }
+        }
+
+        public void Stop()
+        {
+            lock (_lifecycleLock)
+            {
+                StopInternal();
+            }
+        }
+
+        private void StopInternal()
+        {
+            Thread t = _hookThread;
+            uint tid = _hookThreadId;
+            if (tid != 0)
+            {
+                Native.PostThreadMessage(tid, Native.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            }
+            if (t != null && t.IsAlive)
+            {
+                t.Join(1500);
+            }
+            _hookThread = null;
+            _hookActive = false;
+            _hookThreadId = 0;
+            _swallowPendingKeyUp = false;
+        }
+
+        private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                if (Interlocked.Exchange(ref _resetKeyUpFlag, 0) != 0)
+                {
+                    _swallowPendingKeyUp = false;
+                }
+
+                int msg = wParam.ToInt32();
+                uint targetVk = _targetVk;
+                if (targetVk != 0 && (msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN || msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP))
+                {
+                    uint vkCode = unchecked((uint)Marshal.ReadInt32(lParam, 0));
+                    if (vkCode == targetVk)
+                    {
+                        uint flags = unchecked((uint)Marshal.ReadInt32(lParam, 8));
+                        bool isInjected = (flags & Native.LLKHF_INJECTED_MASK) != 0u;
+                        bool physicalOnly = _physicalOnly;
+
+                        if (msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP)
+                        {
+                            if (!isInjected && _swallowPendingKeyUp)
+                            {
+                                _swallowPendingKeyUp = false;
+                                return (IntPtr)1;
+                            }
+                        }
+                        else
+                        {
+                            if (physicalOnly && isInjected)
+                            {
+                                Interlocked.Increment(ref _ignoredInjectedCount);
+                            }
+                            else
+                            {
+                                bool hasModifier =
+                                    ((Native.GetAsyncKeyState(Native.VK_CONTROL) & 0x8000) != 0) ||
+                                    ((Native.GetAsyncKeyState(Native.VK_SHIFT) & 0x8000) != 0) ||
+                                    ((Native.GetAsyncKeyState(Native.VK_MENU) & 0x8000) != 0) ||
+                                    ((Native.GetAsyncKeyState(Native.VK_LWIN) & 0x8000) != 0) ||
+                                    ((Native.GetAsyncKeyState(Native.VK_RWIN) & 0x8000) != 0);
+
+                                if (PhysicalUnlockEvaluator.ShouldTrigger(msg, vkCode, flags, targetVk, physicalOnly, hasModifier))
+                                {
+                                    if (!_swallowPendingKeyUp)
+                                    {
+                                        _swallowPendingKeyUp = true;
+                                        long hwndVal = Interlocked.Read(ref _notifyHwndVal);
+                                        if (hwndVal != 0)
+                                        {
+                                            Native.PostMessage(new IntPtr(hwndVal), Native.WM_APP_PHYSICAL_UNLOCK, IntPtr.Zero, IntPtr.Zero);
+                                        }
+                                    }
+                                    return (IntPtr)1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Native.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+        }
+
+        public void Dispose()
+        {
+            Stop();
+        }
+    }
+
     internal class Config
     {
         public DetectMode Mode = DetectMode.ToDeskAuto;
@@ -1069,6 +1301,7 @@ namespace ToDeskModPlus
         public uint HotkeyKey = (uint)Keys.B;
 
         public uint UnlockHotkeyKey = (uint)Keys.F9;
+        public bool UnlockPhysicalOnly = true;
         public uint LockHotkeyModifiers = Native.MOD_CONTROL | Native.MOD_ALT;
         public uint LockHotkeyKey = (uint)Keys.L;
 
@@ -1187,6 +1420,9 @@ namespace ToDeskModPlus
                         break;
                     case "wheelfixonlyinjected":
                         c.WheelFixOnlyInjected = ParseBool(val);
+                        break;
+                    case "unlockphysicalonly":
+                        c.UnlockPhysicalOnly = ParseBool(val);
                         break;
                     case "hotkey":
                         if (val.Length == 0)
@@ -1595,6 +1831,8 @@ namespace ToDeskModPlus
             sb.AppendLine("Hotkey=" + FormatHotkey());
             sb.AppendLine("# 一键解开黑屏热键 - 单个按键（仅黑屏/防窥开启时生效，例如 F9，留空禁用）");
             sb.AppendLine("UnlockHotkey=" + FormatUnlockHotkey());
+            sb.AppendLine("# 单键解开黑屏仅限本机物理键盘（防止平板/手机远控键盘误触）：1 / 0");
+            sb.AppendLine("UnlockPhysicalOnly=" + (UnlockPhysicalOnly ? "1" : "0"));
             sb.AppendLine("# 一键锁定黑屏热键 - 联合按键（例如 Control+Alt+L，留空禁用）");
             sb.AppendLine("LockHotkey=" + FormatLockHotkey());
             sb.AppendLine();
@@ -2557,7 +2795,7 @@ namespace ToDeskModPlus
                 SlotUnlock,
                 44,
                 "1. 一键解开黑屏（单个按键）",
-                "仅黑屏/防窥开启时生效，平时不占用按键，不影响打字",
+                "仅本机物理键盘在防窥开启时生效，平板/手机远控打字不误触",
                 out txtUnlock,
                 out btnRecordUnlock,
                 out btnClearUnlock);
@@ -3199,7 +3437,8 @@ namespace ToDeskModPlus
                 imagePathLabel.Text = "当前伪装图：" + Path.GetFileName(cfg.ImagePath);
             }
 
-            hotkeySummaryLabel.Text = string.Format("单键解黑屏：{0}\r\n组合键锁黑屏：{1}",
+            hotkeySummaryLabel.Text = string.Format("{0}{1}\r\n组合键锁黑屏：{2}",
+                (cfg.UnlockPhysicalOnly && cfg.UnlockHotkeyKey != 0) ? "单键解黑屏(仅本机)：" : "单键解黑屏：",
                 cfg.FormatUnlockHotkeyDisplay(),
                 cfg.FormatLockHotkeyDisplay());
 
@@ -3246,6 +3485,11 @@ namespace ToDeskModPlus
                 owner.OnHotkey(m.WParam.ToInt32());
                 return;
             }
+            if (m.Msg == Native.WM_APP_PHYSICAL_UNLOCK)
+            {
+                owner.OnHotkey(AppContext.HOTKEY_ID_UNLOCK);
+                return;
+            }
             base.WndProc(ref m);
         }
     }
@@ -3253,7 +3497,7 @@ namespace ToDeskModPlus
     internal class AppContext : ApplicationContext
     {
         private const int HOTKEY_ID_TOGGLE = 1;
-        private const int HOTKEY_ID_UNLOCK = 2;
+        internal const int HOTKEY_ID_UNLOCK = 2;
         private const int HOTKEY_ID_LOCK = 3;
 
         private string baseDir;
@@ -3269,6 +3513,7 @@ namespace ToDeskModPlus
         private OverlayManager overlayManager;
         private CursorHider cursorHider;
         private WheelAntiBounceEngine wheelEngine;
+        private PhysicalUnlockHookEngine physicalUnlockHook;
         private ControlPanel panel;
         private HotkeySettingsDialog hotkeyDialog;
 
@@ -3298,6 +3543,7 @@ namespace ToDeskModPlus
         private HashSet<string> loggedLearn = new HashSet<string>();
 
         private ToolStripMenuItem toggleItem;
+        private ToolStripMenuItem unlockPhysicalOnlyItem;
         private ToolStripMenuItem dispBlackItem;
         private ToolStripMenuItem dispImageItem;
         private ToolStripMenuItem dispLockItem;
@@ -3336,6 +3582,7 @@ namespace ToDeskModPlus
             overlayManager = new OverlayManager();
             cursorHider = new CursorHider();
             wheelEngine = new WheelAntiBounceEngine();
+            physicalUnlockHook = new PhysicalUnlockHookEngine();
             string resErr;
             if (!overlayManager.ReloadResources(config, baseDir, out resErr) && !string.IsNullOrEmpty(resErr))
             {
@@ -3483,6 +3730,9 @@ namespace ToDeskModPlus
             ToolStripMenuItem hotkeySettingsItem = new ToolStripMenuItem("设置快捷键…");
             hotkeySettingsItem.Click += delegate { OpenHotkeySettings(); };
 
+            unlockPhysicalOnlyItem = new ToolStripMenuItem("单键解锁仅限本机键盘");
+            unlockPhysicalOnlyItem.Click += delegate { ToggleUnlockPhysicalOnly(); };
+
             ToolStripMenuItem dispMenu = new ToolStripMenuItem("遮罩显示方式");
             dispBlackItem = new ToolStripMenuItem("纯黑屏");
             dispImageItem = new ToolStripMenuItem("自定义伪装图片");
@@ -3582,6 +3832,7 @@ namespace ToDeskModPlus
             {
                 toggleItem,
                 hotkeySettingsItem,
+                unlockPhysicalOnlyItem,
                 new ToolStripSeparator(),
                 dispMenu,
                 pickImageItem,
@@ -3654,6 +3905,10 @@ namespace ToDeskModPlus
                 Native.UnregisterHotKey(messageForm.Handle, HOTKEY_ID_UNLOCK);
                 unlockHotkeyRegistered = false;
             }
+            if (physicalUnlockHook != null)
+            {
+                physicalUnlockHook.Stop();
+            }
             if (lockHotkeyRegistered)
             {
                 Native.UnregisterHotKey(messageForm.Handle, HOTKEY_ID_LOCK);
@@ -3663,30 +3918,36 @@ namespace ToDeskModPlus
 
         private void SyncUnlockHotkeyRegistration()
         {
-            bool shouldRegister = blanked && !hotkeysPaused && config.UnlockHotkeyKey != 0;
-            if (shouldRegister)
+            if (unlockHotkeyRegistered)
             {
-                if (!unlockHotkeyRegistered)
+                Native.UnregisterHotKey(messageForm.Handle, HOTKEY_ID_UNLOCK);
+                unlockHotkeyRegistered = false;
+            }
+
+            bool shouldHook = blanked && !hotkeysPaused && config.UnlockHotkeyKey != 0;
+            if (shouldHook)
+            {
+                if (physicalUnlockHook != null && !physicalUnlockHook.Start(messageForm.Handle, config.UnlockHotkeyKey, config.UnlockPhysicalOnly))
                 {
-                    if (Native.RegisterHotKey(messageForm.Handle, HOTKEY_ID_UNLOCK,
-                        Native.MOD_NOREPEAT, config.UnlockHotkeyKey))
-                    {
-                        unlockHotkeyRegistered = true;
-                    }
-                    else
-                    {
-                        WriteLog("单键解开黑屏热键注册失败（可能被占用）：" + config.FormatUnlockHotkeyDisplay());
-                    }
+                    WriteLog("单键解开黑屏钩子安装失败：" + config.FormatUnlockHotkeyDisplay());
                 }
             }
             else
             {
-                if (unlockHotkeyRegistered)
+                if (physicalUnlockHook != null)
                 {
-                    Native.UnregisterHotKey(messageForm.Handle, HOTKEY_ID_UNLOCK);
-                    unlockHotkeyRegistered = false;
+                    physicalUnlockHook.Stop();
                 }
             }
+        }
+
+        private void ToggleUnlockPhysicalOnly()
+        {
+            config.UnlockPhysicalOnly = !config.UnlockPhysicalOnly;
+            config.Save(configPath);
+            SyncUnlockHotkeyRegistration();
+            WriteLog("单键解锁仅限本机键盘: " + (config.UnlockPhysicalOnly ? "已开启" : "已关闭"));
+            RefreshUiState();
         }
 
         public void OnHotkey(int id)
@@ -3753,14 +4014,6 @@ namespace ToDeskModPlus
                         return "「一键再锁定黑屏」(" + Config.FormatHotkeyDisplayString(lockMods, lockKey) + ") 已被其他程序占用，请更换。";
                     }
                     registeredIds.Add(102);
-                }
-                if (unlockKey != 0)
-                {
-                    if (!Native.RegisterHotKey(messageForm.Handle, 103, Native.MOD_NOREPEAT, unlockKey))
-                    {
-                        return "「一键解开黑屏」(" + Config.FormatHotkeyDisplayString(0, unlockKey) + ") 已被系统或其它程序占用，请更换。";
-                    }
-                    registeredIds.Add(103);
                 }
                 return null;
             }
@@ -4336,6 +4589,7 @@ namespace ToDeskModPlus
                 dispLockItem.Checked = config.Display == DisplayMode.LockScreen;
                 dispMonitorOffItem.Checked = config.Display == DisplayMode.MonitorOff;
                 if (hideCursorItem != null) hideCursorItem.Checked = config.HideCursor;
+                if (unlockPhysicalOnlyItem != null) unlockPhysicalOnlyItem.Checked = config.UnlockPhysicalOnly;
 
                 if (wheelFixEnabledItem != null)
                 {
@@ -4412,6 +4666,7 @@ namespace ToDeskModPlus
 
             if (cursorHider != null) cursorHider.Dispose();
             if (wheelEngine != null) wheelEngine.Dispose();
+            if (physicalUnlockHook != null) physicalUnlockHook.Dispose();
             UnregisterAllHotkeys();
 
             if (tray != null)
@@ -4538,6 +4793,7 @@ namespace ToDeskModPlus
                 c1.HotkeyModifiers = Native.MOD_CONTROL | Native.MOD_SHIFT;
                 c1.HotkeyKey = (uint)Keys.F8;
                 c1.UnlockHotkeyKey = (uint)Keys.Scroll;
+                c1.UnlockPhysicalOnly = false;
                 c1.LockHotkeyModifiers = Native.MOD_CONTROL | Native.MOD_ALT;
                 c1.LockHotkeyKey = (uint)Keys.L;
                 c1.HideCursor = false;
@@ -4554,6 +4810,7 @@ namespace ToDeskModPlus
                     && c2.FormatLockHotkey() == "Control+Alt+L"
                     && c2.ImagePath == tempImg
                     && !c2.HideCursor
+                    && !c2.UnlockPhysicalOnly
                     && !c2.WheelFixEnabled
                     && c2.WheelFixPreset == WheelFilterPreset.Strong
                     && !c2.WheelFixOnlyInjected;
@@ -4951,6 +5208,58 @@ namespace ToDeskModPlus
                 if (testHook != IntPtr.Zero) { try { Native.UnhookWinEvent(testHook); } catch { } }
                 if (rivalForm != null) { try { rivalForm.Close(); rivalForm.Dispose(); } catch { } }
                 if (ovProbe != null) { try { ovProbe.Hide(); ovProbe.Dispose(); } catch { } }
+            }
+
+            // 9. 单键解锁物理/远控注入键盘信号隔离与 WH_KEYBOARD_LL 钩子线程验证
+            Form kbDummyForm = null;
+            try
+            {
+                uint vk6 = (uint)Keys.D6;
+                uint vk7 = (uint)Keys.D7;
+                bool ev1 = PhysicalUnlockEvaluator.ShouldTrigger(Native.WM_KEYDOWN, vk6, 0x00u, vk6, true, false); // 本机物理 6 -> true
+                bool ev2 = !PhysicalUnlockEvaluator.ShouldTrigger(Native.WM_KEYDOWN, vk6, Native.LLKHF_INJECTED, vk6, true, false); // 远控注入 6 -> false
+                bool ev3 = !PhysicalUnlockEvaluator.ShouldTrigger(Native.WM_KEYDOWN, vk6, Native.LLKHF_LOWER_IL_INJECTED, vk6, true, false); // 低权限注入 6 -> false
+                bool ev4 = !PhysicalUnlockEvaluator.ShouldTrigger(Native.WM_KEYDOWN, vk6, 0x00u, vk6, true, true); // 本机 Shift+6 -> false
+                bool ev5 = !PhysicalUnlockEvaluator.ShouldTrigger(Native.WM_KEYDOWN, vk7, 0x00u, vk6, true, false); // 其他键 7 -> false
+                bool ev6 = PhysicalUnlockEvaluator.ShouldTrigger(Native.WM_KEYDOWN, vk6, Native.LLKHF_INJECTED, vk6, false, false); // physicalOnly=false -> true
+                bool evalOk = ev1 && ev2 && ev3 && ev4 && ev5 && ev6;
+
+                kbDummyForm = new Form();
+                kbDummyForm.ShowInTaskbar = false;
+                kbDummyForm.WindowState = FormWindowState.Minimized;
+                kbDummyForm.FormBorderStyle = FormBorderStyle.None;
+                IntPtr kbHwnd = kbDummyForm.Handle;
+
+                bool kbStartOk = false;
+                bool kbStopOk = false;
+                using (PhysicalUnlockHookEngine kbEng = new PhysicalUnlockHookEngine())
+                {
+                    kbStartOk = kbEng.Start(kbHwnd, vk6, true) && kbEng.IsHookActive;
+                    kbEng.Stop();
+                    kbStopOk = !kbEng.IsHookActive;
+                }
+
+                sb.AppendLine(string.Format("PhysicalUnlockGuard: EvalLogic={0}, HookStart={1}, HookStop={2}",
+                    evalOk, kbStartOk, kbStopOk));
+
+                if (!evalOk || !kbStartOk || !kbStopOk)
+                {
+                    sb.AppendLine("[FAIL] PhysicalUnlockGuard evaluator or WH_KEYBOARD_LL hook verification failed.");
+                    allPassed = false;
+                }
+                else
+                {
+                    sb.AppendLine("[PASS] PhysicalUnlockGuard evaluator and WH_KEYBOARD_LL hook thread verified.");
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("[FAIL] PhysicalUnlockGuard exception: " + ex.Message);
+                allPassed = false;
+            }
+            finally
+            {
+                if (kbDummyForm != null) { try { kbDummyForm.Dispose(); } catch { } }
             }
 
             sb.AppendLine("OVERALL: " + (allPassed ? "PASS" : "FAIL"));
